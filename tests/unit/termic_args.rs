@@ -8,6 +8,7 @@ fn spec(provider: Provider, place: Place) -> StartSpec {
         name: "f1-api-ab12cd".into(),
         repo: "/repo".into(),
         provider,
+        beside: None,
         prompt: "secret prompt".into(),
         place,
         mcp: None,

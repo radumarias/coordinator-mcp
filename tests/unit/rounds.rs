@@ -4,7 +4,7 @@ use serde_json::json;
 
 use crate::plan::{draft, task};
 
-const C1: &str = "1111111111111111111111111111111111111111";
+pub const C1: &str = "1111111111111111111111111111111111111111";
 const C2: &str = "2222222222222222222222222222222222222222";
 const ALL: [Provider; 3] = Provider::ALL;
 
@@ -15,7 +15,7 @@ fn coding() -> Task {
     t
 }
 
-fn approve(commit: &str, fixed: &[&str]) -> ReviewDoc {
+pub fn approve(commit: &str, fixed: &[&str]) -> ReviewDoc {
     let previous: Vec<_> = fixed.iter().map(|id| json!({"id": id, "status": "fixed"})).collect();
     let ids: Vec<String> = fixed.iter().map(|s| s.to_string()).collect();
     ReviewDoc::parse(
@@ -27,7 +27,7 @@ fn approve(commit: &str, fixed: &[&str]) -> ReviewDoc {
     .unwrap()
 }
 
-fn block(commit: &str, title: &str) -> ReviewDoc {
+pub fn block(commit: &str, title: &str) -> ReviewDoc {
     ReviewDoc::parse(
         &json!({"commit": commit, "verdict": "request_changes", "summary": "bug",
                 "findings": [{"severity": "blocking", "file": "a.rs", "line": 1, "title": title, "detail": "d"},

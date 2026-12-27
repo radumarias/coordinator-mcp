@@ -2,21 +2,26 @@
 
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{Output, Stdio};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use async_trait::async_trait;
+use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::io::AsyncWriteExt;
-use tokio::process::Command;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, Command};
+use tokio::sync::{mpsc, watch};
 
-use super::{AgentRunner, Found, McpAccess, Place, StartSpec, WaitOutcome};
+use super::{AgentRunner, Found, McpAccess, PanelEnd, Place, Press, StartSpec, WaitOutcome};
 use crate::model::{AgentRef, Provider};
+use crate::panel::Panel;
 use crate::store::{create_private_dir, write_private};
 use crate::text::plain;
 
 /// Termic's documented exit codes.
+/// Also what a version without the command answers.
+const USAGE: i32 = 2;
 const NEEDS_INPUT: i32 = 3;
 const NOT_RUNNING: i32 = 4;
 const TIMED_OUT: i32 = 7;
@@ -35,6 +40,28 @@ struct Answer {
     code: i32,
     stdout: String,
     stderr: String,
+}
+
+impl From<Output> for Answer {
+    fn from(out: Output) -> Answer {
+        Answer {
+            code: out.status.code().unwrap_or(-1),
+            stdout: String::from_utf8_lossy(&out.stdout).into(),
+            stderr: String::from_utf8_lossy(&out.stderr).into(),
+        }
+    }
+}
+
+/// What `termic panel` prints.
+#[derive(Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+enum PanelEvent {
+    Press(Press),
+    Error {
+        message: String,
+    },
+    #[serde(other)]
+    Other,
 }
 
 impl Answer {
@@ -57,7 +84,7 @@ impl TermicRunner {
         self
     }
 
-    async fn run(&self, dir: Option<&Path>, args: &[String], stdin: Option<&str>, limit: Duration) -> Result<Answer> {
+    fn spawn(&self, dir: Option<&Path>, args: &[String], stdin: Stdio) -> Result<Child> {
         let mut command = Command::new(&self.command);
         command
             .args(args)
@@ -68,16 +95,20 @@ impl TermicRunner {
             .env_remove("TERMIC_TASK_ID")
             .env_remove("TERMIC_TASK")
             .env_remove("TERMIC_TAB_ID")
-            .stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() })
+            .stdin(stdin)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
         if let Some(dir) = dir {
             command.current_dir(dir);
         }
-        let mut child = command
+        command
             .spawn()
-            .with_context(|| format!("can't run {}. Is Termic's command line installed?", self.command.display()))?;
+            .with_context(|| format!("can't run {}. Is Termic's command line installed?", self.command.display()))
+    }
+
+    async fn run(&self, dir: Option<&Path>, args: &[String], stdin: Option<&str>, limit: Duration) -> Result<Answer> {
+        let mut child = self.spawn(dir, args, if stdin.is_some() { Stdio::piped() } else { Stdio::null() })?;
         if let (Some(text), Some(mut pipe)) = (stdin, child.stdin.take()) {
             // A command that fails early closes its input. What it says matters more than that.
             let _ = pipe.write_all(text.as_bytes()).await;
@@ -85,11 +116,7 @@ impl TermicRunner {
         let out = tokio::time::timeout(limit, child.wait_with_output())
             .await
             .with_context(|| format!("termic {} didn't answer", args[0]))??;
-        Ok(Answer {
-            code: out.status.code().unwrap_or(-1),
-            stdout: String::from_utf8_lossy(&out.stdout).into(),
-            stderr: String::from_utf8_lossy(&out.stderr).into(),
-        })
+        Ok(out.into())
     }
 
     async fn status(&self, agent: &str) -> Result<Value> {
@@ -197,7 +224,15 @@ impl AgentRunner for TermicRunner {
             args.extend(["--project".into(), self.project(&spec.repo).await?]);
         }
         let answer = self.check(Some(&spec.repo), &args, Some(&plain(&spec.prompt))).await?;
-        agent_ref(&answer["task"])
+        let agent = agent_ref(&answer["task"])?;
+        if let Some(beside) = &spec.beside {
+            // Only how Termic lists it, so it works without.
+            let args = strings(&["group", &agent.id, "--join", beside, "--json"]);
+            if let Err(e) = self.check(None, &args, None).await {
+                tracing::debug!("{} isn't listed with its lead: {e:#}", agent.name);
+            }
+        }
+        Ok(agent)
     }
 
     async fn find(&self, agent: &str) -> Result<Option<Found>> {
@@ -251,6 +286,42 @@ impl AgentRunner for TermicRunner {
 
     async fn remove(&self, agent: &AgentRef) -> Result<()> {
         self.check(None, &strings(&["archive", &agent.id, "--yes", "--json"]), None).await.map(drop)
+    }
+
+    async fn panel(
+        &self,
+        beside: &str,
+        mut lists: watch::Receiver<Panel>,
+        presses: mpsc::Sender<Press>,
+    ) -> Result<PanelEnd> {
+        let mut child = self.spawn(None, &strings(&["panel", beside]), Stdio::piped())?;
+        let (Some(mut pipe), Some(out)) = (child.stdin.take(), child.stdout.take()) else { bail!("no pipes") };
+        let mut events = BufReader::new(out).lines();
+        lists.mark_changed();
+        loop {
+            tokio::select! {
+                changed = lists.changed() => {
+                    if changed.is_err() {
+                        return Ok(PanelEnd::LetGo);
+                    }
+                    let list = serde_json::to_string(&*lists.borrow_and_update())? + "\n";
+                    // When it has ended, what it said comes next.
+                    let _ = pipe.write_all(list.as_bytes()).await;
+                }
+                line = events.next_line() => match line? {
+                    Some(line) => match serde_json::from_str(&line) {
+                        Ok(PanelEvent::Press(press)) => presses.send(press).await?,
+                        Ok(PanelEvent::Error { message }) => tracing::warn!("Termic didn't take the panel: {message}"),
+                        Ok(PanelEvent::Other) => {}
+                        Err(e) => tracing::warn!("termic panel said something unexpected: {e}"),
+                    },
+                    None => break,
+                },
+            }
+        }
+        drop(pipe);
+        let answer: Answer = child.wait_with_output().await?.into();
+        if answer.code == USAGE { Ok(PanelEnd::Unsupported) } else { Err(answer.error("panel")) }
     }
 
     async fn is_sandboxed(&self, agent: &AgentRef) -> Result<bool> {

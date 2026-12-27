@@ -114,7 +114,7 @@ pub fn router(coordinator: Arc<Coordinator>, home: &Path) -> Result<Router> {
         .route(
             "/admin/approvals/{id}",
             post(async |State(c): State<Arc<Coordinator>>, UrlPath(id): UrlPath<u32>, Json(d): Json<Decision>| {
-                finish(async move { c.decide_from_terminal(id, d.approve).await }).await
+                finish(async move { c.decide_outside_chat(id, None, d.approve).await }).await
             }),
         )
         .layer(middleware::from_fn_with_state(Arc::<str>::from(token_sha(&admin)), admin_door))

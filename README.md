@@ -57,6 +57,16 @@ Nothing is pushed.
 The program asks for your approval in the lead's chat, as a form that the lead can't fill in.
 If the chat can't show it, use `coord approve`.
 
+### The panel
+
+A Termic with panels also shows a **Coordinator** tab on the right, beside the lead's chat.
+It lists what needs you, what is running and what is done.
+You can answer a question there with a button, and click a coder to read its conversation and write to it.
+A review shows only as "In, hidden" until all three are in.
+
+Panels aren't in a Termic release yet. They are on the `coordinator-panel` branch of [this fork](https://github.com/radumarias/termic/tree/coordinator-panel).
+With any other Termic everything works the same, without the tab.
+
 To read the discussions yourself, open <http://127.0.0.1:4100> while `coord serve` runs.
 
 ## Settings

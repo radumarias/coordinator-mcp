@@ -996,3 +996,119 @@ async fn a_second_signal_does_not_wait_for_a_merge_that_hangs() {
     merge.abort();
     assert!(!w.main_has("a.rs"));
 }
+
+#[tokio::test]
+async fn the_person_approves_in_the_panel_beside_the_lead() {
+    let w = World::new().await;
+    let lead = w.lead(Person::CannotBeAsked, Protocol::Current).await;
+    let chat = w.agent("coord-lead").await;
+    chat.panel("nothing yet", |p| p["title"] == "Coordinator").await;
+    let f = w.started(&lead, &[("api", &[])]).await;
+    let question = chat.asked("Start \"Retry uploads\"?").await;
+    assert_eq!(w.agents().len(), 1, "nothing runs before the answer");
+    chat.press(&question, "approve");
+    chat.told("approved").await;
+    let (agent, coder) = w.coder("f1-api").await;
+    chat.panel("the coder", |p| p["sections"][1]["items"][0]["tasks"][0]["task"] == agent.info["id"]).await;
+
+    let c = w.finish(&agent, &coder, "retry.rs", "fn retry() {}\n").await;
+    w.review("f1-api", 1, "codex", block(&c, "zebra race")).await;
+    let sealed = chat.panel("one review", |p| p.to_string().contains("1 of 3 in")).await;
+    assert!(!sealed.to_string().contains("zebra"), "{sealed}");
+    w.review("f1-api", 1, "claude", approve(&c, &[])).await;
+    w.review("f1-api", 1, "antigravity", approve(&c, &[])).await;
+    let reviews = w.reviews(&lead, &f, "api").await;
+    let finding = reviews["open_blocking"][0]["id"].as_str().unwrap();
+    let waive = json!({"feature": f, "task": "api", "finding": finding, "reason": "It is only a test"});
+    lead.call("waive_finding", waive).await.unwrap();
+    let waiver = chat.asked("Accept this blocking finding").await;
+    chat.press(&waiver, "reject");
+    chat.told("said no").await;
+    assert!(lead.call("merge", json!({"feature": f, "task": "api"})).await.is_err());
+}
+
+#[tokio::test]
+async fn a_click_on_an_older_question_answers_nothing() {
+    let w = World::new().await;
+    let lead = w.lead(Person::CannotBeAsked, Protocol::Current).await;
+    let chat = w.agent("coord-lead").await;
+    w.started(&lead, &[("api", &[])]).await;
+    let mut question = chat.asked("Start").await;
+    question["version"] = json!("an older one");
+    chat.press(&question, "approve");
+    let p = chat.panel("why nothing happened", |p| p["note"].is_string()).await;
+    assert!(p["note"].as_str().unwrap().contains("changed"), "{p}");
+    assert_eq!(w.agents().len(), 1);
+    assert!(chat.inbox().is_empty(), "the lead has nothing to do about it: {:?}", chat.inbox());
+    // The question is still there to answer.
+    chat.press(&chat.asked("Start").await, "approve");
+    w.agent("f1-api").await;
+    chat.panel("no old note", |p| p["note"].is_null()).await;
+}
+
+#[tokio::test]
+async fn what_the_person_approved_and_did_not_work_is_said_in_the_panel() {
+    let w = World::new().await;
+    let lead = w.lead(Person::CannotBeAsked, Protocol::Current).await;
+    let chat = w.agent("coord-lead").await;
+    let f = w.started(&lead, &[("api", &[])]).await;
+    chat.press(&chat.asked("Start").await, "approve");
+    let (agent, coder) = w.coder("f1-api").await;
+    let c = w.finish(&agent, &coder, "a.rs", "1").await;
+    w.all_approve("f1-api", 1, &c, &[]).await;
+    w.reviews(&lead, &f, "api").await;
+    lead.call("merge", json!({"feature": f, "task": "api"})).await.unwrap();
+    let merge = chat.asked("Merge api").await;
+    assert_eq!(merge["tasks"][0]["task"], agent.info["id"], "its coder is one click away");
+    agent.write("sneaky.rs", "x");
+    chat.press(&merge, "approve");
+    let p = chat.panel("the reason", |p| p["note"].is_string()).await;
+    assert!(p["note"].as_str().unwrap().contains("uncommitted"), "{p}");
+    assert!(!w.main_has("a.rs"));
+}
+
+#[tokio::test]
+async fn the_panel_is_back_after_termic_was_closed() {
+    let w = World::new().await;
+    w.lead(Person::Approves, Protocol::Current).await;
+    let chat = w.agent("coord-lead").await;
+    chat.panel("nothing yet", |p| p["title"] == "Coordinator").await;
+    let root = w.dir.path().join("termic");
+    std::fs::write(root.join("app-not-running"), "").unwrap();
+    let tries = || std::fs::read(root.join("panel-tries")).unwrap().len();
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let before = tries();
+    std::fs::remove_file(root.join("app-not-running")).unwrap();
+    eventually("another try", async || (tries() > before).then_some(())).await;
+}
+
+#[tokio::test]
+async fn a_termic_without_panels_or_groups_works_as_before() {
+    let w = World::new().await;
+    let root = w.dir.path().join("termic");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("no-panel"), "").unwrap();
+    std::fs::write(root.join("no-groups"), "").unwrap();
+    let lead = w.lead(Person::Approves, Protocol::Current).await;
+    w.started(&lead, &[("api", &[])]).await;
+    let (agent, coder) = w.coder("f1-api").await;
+    w.finish(&agent, &coder, "a.rs", "1").await;
+    w.agent("f1-api_r1-codex").await;
+    assert_eq!(std::fs::read(root.join("panel-tries")).unwrap().len(), 1, "it asks once");
+}
+
+#[tokio::test]
+async fn agents_are_grouped_under_their_lead() {
+    let w = World::new().await;
+    let lead = w.lead(Person::Approves, Protocol::Current).await;
+    let chat = w.agent("coord-lead").await;
+    w.started(&lead, &[("api", &[])]).await;
+    let (agent, coder) = w.coder("f1-api").await;
+    w.finish(&agent, &coder, "a.rs", "1").await;
+    for name in ["f1-api", "f1-api_r1-codex"] {
+        eventually(&format!("{name} to be in the group"), async || {
+            (w.agent(name).await.info["group"] == chat.info["id"]).then_some(())
+        })
+        .await;
+    }
+}

@@ -6,6 +6,7 @@
 mod board_sync;
 mod board_view;
 mod drive;
+mod panel;
 mod seat;
 
 use std::collections::HashSet;
@@ -274,6 +275,7 @@ impl Coordinator {
                 name: lead_tab(&lead),
                 repo: lead.repo.clone(),
                 provider: Provider::Claude,
+                beside: None,
                 prompt: prompts::lead(&lead, busy),
                 place: Place::MainCheckout,
                 mcp: Some(McpAccess { url: format!("{}/lead", self.config.url()), token }),
@@ -502,10 +504,11 @@ impl Coordinator {
         }
     }
 
-    /// The person's answer from a terminal. The lead hears about it in its chat.
-    pub async fn decide_from_terminal(self: &Arc<Self>, id: u32, approved: bool) -> Result<String> {
-        let lead = self.store.read(|s| s.approvals.iter().find(|a| a.id == id).map(|a| a.lead.clone())).await;
-        let result = self.decide(id, None, approved).await;
+    /// The person's answer from a terminal or the panel. The lead hears about it in its chat.
+    pub async fn decide_outside_chat(self: &Arc<Self>, id: u32, nonce: Option<&str>, approved: bool) -> Result<String> {
+        let asked = |a: &&Approval| a.id == id && nonce.is_none_or(|n| n == a.nonce);
+        let lead = self.store.read(|s| s.approvals.iter().find(asked).map(|a| a.lead.clone())).await;
+        let result = self.decide(id, nonce, approved).await;
         if let Some(lead) = lead {
             let news = match &result {
                 Ok(text) if approved => format!("The person approved question {id}. {text}"),

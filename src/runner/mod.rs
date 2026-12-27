@@ -8,8 +8,11 @@ use std::time::Duration;
 
 use anyhow::Result;
 use async_trait::async_trait;
+use serde::Deserialize;
+use tokio::sync::{mpsc, watch};
 
 use crate::model::{AgentRef, Provider};
+use crate::panel::Panel;
 
 /// Where an agent works.
 #[derive(Debug, Clone)]
@@ -35,6 +38,8 @@ pub struct StartSpec {
     pub name: String,
     pub repo: PathBuf,
     pub provider: Provider,
+    /// The agent it belongs to, and is listed with where that is possible.
+    pub beside: Option<String>,
     pub prompt: String,
     pub place: Place,
     pub mcp: Option<McpAccess>,
@@ -60,6 +65,22 @@ pub struct Found {
     pub open: bool,
 }
 
+/// A button the person pressed in a panel.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Press {
+    pub item: String,
+    pub version: String,
+    pub button: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PanelEnd {
+    /// Nobody has lists for it any more.
+    LetGo,
+    /// This version of the runner has no panels.
+    Unsupported,
+}
+
 #[async_trait]
 pub trait AgentRunner: Send + Sync {
     async fn start(&self, spec: &StartSpec) -> Result<AgentRef>;
@@ -75,6 +96,14 @@ pub trait AgentRunner: Send + Sync {
     async fn stop(&self, agent: &AgentRef) -> Result<Option<AgentRef>>;
     /// Removes a stopped agent and its worktree. Its branch stays.
     async fn remove(&self, agent: &AgentRef) -> Result<()>;
+    /// Shows a list beside an agent for as long as `lists` is there, and passes on what the person
+    /// presses in it.
+    async fn panel(
+        &self,
+        beside: &str,
+        lists: watch::Receiver<Panel>,
+        presses: mpsc::Sender<Press>,
+    ) -> Result<PanelEnd>;
     /// Whether this agent runs in the sandbox, where there is one.
     async fn is_sandboxed(&self, agent: &AgentRef) -> Result<bool>;
     /// Whether `sandboxed` keeps agents out of each other's folders on this machine.

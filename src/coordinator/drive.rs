@@ -20,7 +20,7 @@ use crate::runner::{McpAccess, Place, StartSpec, WaitOutcome};
 /// How long to pause before an idle agent is looked at again, or a failed step is repeated.
 const PAUSE: Duration = Duration::from_secs(5);
 /// How many pauses to take at once where nothing changes until a person does something.
-const LONG: u32 = 12;
+pub(super) const LONG: u32 = 12;
 /// A wait that took this long means the agent was working.
 const WORKED: Duration = Duration::from_secs(3);
 const STOP_ATTEMPTS: u32 = 5;
@@ -31,6 +31,8 @@ enum Job {
     Watch(Seat),
     Deliver(Recipient),
     Stop(Retired),
+    /// The panel beside this lead.
+    Panel(String),
 }
 
 impl Job {
@@ -39,6 +41,7 @@ impl Job {
             Job::Start(seat) | Job::Watch(seat) => seat.board_key(),
             Job::Deliver(to) => format!("deliver to {to:?}"),
             Job::Stop(r) => format!("stop {}", r.agent.id),
+            Job::Panel(lead) => format!("panel of {lead}"),
         }
     }
 }
@@ -49,6 +52,7 @@ fn jobs(s: &State, retry_ms: u64) -> Vec<Job> {
     let mut jobs: Vec<Job> = s.retired.iter().cloned().map(Job::Stop).collect();
     // One is enough for all of a recipient's letters, and repeats are left out when they start.
     jobs.extend(s.letters.iter().map(|l| Job::Deliver(l.to.clone())));
+    jobs.extend(s.leads.iter().filter(|l| l.agent.is_some()).map(|l| Job::Panel(l.id.clone())));
     // An agent starts only once Board shows its task, with everything before it done.
     let may_start = s.board_ops.is_empty();
     let mut add = |seat: Seat, w: &Worker| match &w.agent {
@@ -103,6 +107,7 @@ impl Coordinator {
                     Job::Watch(seat) => this.watch(&seat).await,
                     Job::Deliver(to) => this.deliver(&to).await,
                     Job::Stop(retired) => this.stop(&retired).await,
+                    Job::Panel(lead) => this.keep_panel(&lead).await,
                 };
                 if let Err(e) = result {
                     tracing::error!("{name}: {e:#}");
@@ -115,7 +120,7 @@ impl Coordinator {
         Ok(())
     }
 
-    fn pause(&self) -> Duration {
+    pub(super) fn pause(&self) -> Duration {
         PAUSE.min(Duration::from_millis(self.config.timing.nudge_ms))
     }
 
@@ -200,6 +205,7 @@ impl Coordinator {
             name,
             repo: lead.repo.clone(),
             provider: t.coder,
+            beside: lead.agent.as_ref().map(|a| a.id.clone()),
             prompt: prompts::coder(f, t),
             place: Place::NewWorktree { base: lead.target.clone() },
             mcp: Some(McpAccess { url: format!("{}/agent", self.config.url()), token }),
@@ -227,6 +233,7 @@ impl Coordinator {
             name,
             repo: lead.repo.clone(),
             provider,
+            beside: lead.agent.as_ref().map(|a| a.id.clone()),
             prompt: prompts::reviewer(f, t, &base),
             place: Place::Existing { path },
             mcp: None,

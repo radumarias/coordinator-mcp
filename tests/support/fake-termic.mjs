@@ -5,6 +5,7 @@
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync, appendFileSync } from "node:fs";
 import { join } from "node:path";
+import { createInterface } from "node:readline";
 
 const root = process.env.FAKE_TERMIC_DIR;
 mkdirSync(root, { recursive: true });
@@ -111,4 +112,30 @@ if (verb === "new") {
   }
   save({ ...t, archived: true });
   console.log(JSON.stringify({ task_id: t.id, name: t.name, project: "p", killed_agents: 1 }));
+} else if (verb === "group") {
+  const t = find(words[0]);
+  if (existsSync(join(root, "no-groups"))) fail(1, "these tasks are in different projects");
+  save({ ...t, group: find(flags["--join"]).id });
+  console.log(JSON.stringify({ task_id: t.id }));
+} else if (verb === "panel") {
+  appendFileSync(join(root, "panel-tries"), "x");
+  // As an older Termic answers.
+  if (existsSync(join(root, "no-panel"))) fail(2, "unrecognized subcommand 'panel'");
+  const t = find(words[0]);
+  const file = (ext) => join(root, `${t.id}.${ext}`);
+  const say = (event) => console.log(JSON.stringify(event));
+  say({ event: "ready", owner_task: t.id });
+  createInterface({ input: process.stdin })
+    .on("line", (list) => {
+      writeFileSync(file("panel.new"), list);
+      renameSync(file("panel.new"), file("panel"));
+    })
+    .on("close", () => process.exit(0));
+  setInterval(() => {
+    if (existsSync(join(root, "app-not-running"))) fail(8, "connection to Termic lost");
+    if (!existsSync(file("press"))) return;
+    const press = readFileSync(file("press"), "utf8");
+    rmSync(file("press"));
+    say({ event: "press", ...JSON.parse(press) });
+  }, 25);
 } else fail(2, `unknown command ${verb}`);

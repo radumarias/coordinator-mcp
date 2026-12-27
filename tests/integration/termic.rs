@@ -2,10 +2,11 @@ use std::path::Path;
 use std::time::Duration;
 
 use coordinator_mcp::model::Provider;
+use coordinator_mcp::panel::Panel;
 use coordinator_mcp::runner::termic::TermicRunner;
-use coordinator_mcp::runner::{AgentRunner, McpAccess, Place, StartSpec, WaitOutcome};
+use coordinator_mcp::runner::{AgentRunner, McpAccess, PanelEnd, Place, Press, StartSpec, WaitOutcome};
 
-use crate::support::{fake_termic, repo};
+use crate::support::{eventually, fake_termic, repo};
 
 fn runner(dir: &Path) -> TermicRunner {
     TermicRunner::new(fake_termic(), dir.join("agents")).with_env("FAKE_TERMIC_DIR", dir.join("termic"))
@@ -16,6 +17,7 @@ fn spec(repo: &Path) -> StartSpec {
         name: "f1-api".into(),
         repo: repo.into(),
         provider: Provider::Claude,
+        beside: None,
         prompt: "Do \"it\"\nplease".into(),
         place: Place::NewWorktree { base: "main".into() },
         mcp: None,
@@ -114,4 +116,51 @@ async fn a_reviewer_opens_in_the_folder_that_was_prepared() {
     std::fs::write(dir.path().join("termic/docker-by-default"), "").unwrap();
     let a = r.start(&review).await.unwrap();
     assert_eq!(r.is_sandboxed(&a).await.unwrap(), !r.isolates(), "where there is no sandbox, none can be missing");
+}
+
+#[tokio::test]
+async fn a_panel_takes_lists_and_gives_presses_until_it_is_let_go() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = repo(dir.path());
+    let r = std::sync::Arc::new(runner(dir.path()));
+    let a = r.start(&spec(&repo)).await.unwrap();
+    let titled = |title: &str| Panel { title: title.into(), ..Panel::default() };
+    let (lists, shown) = tokio::sync::watch::channel(titled("one"));
+    let (pressed, mut presses) = tokio::sync::mpsc::channel(4);
+    let session = {
+        let (r, id) = (r.clone(), a.id.clone());
+        tokio::spawn(async move { r.panel(&id, shown, pressed).await })
+    };
+    let termic = dir.path().join("termic");
+    let shows = async |title: &str| {
+        eventually(title, async || {
+            std::fs::read_to_string(termic.join(format!("{}.panel", a.id))).ok()?.contains(title).then_some(())
+        })
+        .await
+    };
+    shows("one").await;
+    lists.send(titled("two")).unwrap();
+    shows("two").await;
+    std::fs::write(termic.join(format!("{}.press", a.id)), r#"{"item":"q1","version":"n","button":"approve"}"#)
+        .unwrap();
+    let press = presses.recv().await.unwrap();
+    assert_eq!(press, Press { item: "q1".into(), version: "n".into(), button: "approve".into() });
+    drop(lists);
+    assert_eq!(session.await.unwrap().unwrap(), PanelEnd::LetGo);
+}
+
+#[tokio::test]
+async fn a_panel_says_why_it_ended() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = repo(dir.path());
+    let r = runner(dir.path());
+    let a = r.start(&spec(&repo)).await.unwrap();
+    let open = async |id: &str| {
+        let (_lists, shown) = tokio::sync::watch::channel(Panel::default());
+        r.panel(id, shown, tokio::sync::mpsc::channel(1).0).await
+    };
+    let gone = open("nobody").await.unwrap_err().to_string();
+    assert!(gone.contains("nobody"), "{gone}");
+    std::fs::write(dir.path().join("termic/no-panel"), "").unwrap();
+    assert_eq!(open(&a.id).await.unwrap(), PanelEnd::Unsupported);
 }

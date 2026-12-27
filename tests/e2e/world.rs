@@ -411,6 +411,28 @@ impl Agent {
             .stdout(Stdio::null());
         assert!(c.status().unwrap().success());
     }
+    /// Waits until the panel beside this agent looks right, and returns it.
+    pub async fn panel(&self, what: &str, ok: impl Fn(&Value) -> bool) -> Value {
+        eventually(&format!("the panel to show {what}"), async || {
+            serde_json::from_str(&std::fs::read_to_string(self.file("panel")).ok()?).ok().filter(&ok)
+        })
+        .await
+    }
+    /// Waits for a question in the panel that contains `needle`.
+    pub async fn asked(&self, needle: &str) -> Value {
+        let find = |p: &Value| {
+            let items = p["sections"][0]["items"].as_array()?;
+            items.iter().find(|i| i["text"].as_str().unwrap().contains(needle)).cloned()
+        };
+        find(&self.panel(needle, |p| find(p).is_some()).await).unwrap()
+    }
+    /// The person presses a button in the panel.
+    pub fn press(&self, item: &Value, button: &str) {
+        let press = json!({"item": item["id"], "version": item["version"], "button": button});
+        let new = self.file("press-new");
+        std::fs::write(&new, press.to_string()).unwrap();
+        std::fs::rename(new, self.file("press")).unwrap();
+    }
     pub fn write(&self, name: &str, text: &str) {
         std::fs::write(self.path().join(name), text).unwrap();
     }

@@ -11,6 +11,7 @@ pub mod coordinator;
 pub mod git;
 pub mod mcp;
 pub mod model;
+pub mod panel;
 pub mod prompts;
 pub mod review;
 pub mod runner;
