@@ -68,9 +68,10 @@ if (verb === "new") {
   const task = { id, name, agent: flags["--agent"], path, branch, main: !!flags["--main"], repo: process.cwd(), sandbox: flags["--sandbox"] ?? "off", yolo: !!flags["--yolo"], args: agentArgs, prompt: text };
   const parent = !flags["--no-group"] && tasks().find((t) => t.id === process.env.TERMIC_TASK_ID);
   if (parent) task.group = parent.id;
-  save(task);
-  // A window that reloads loses a prompt that is still being typed.
+  // A window that reloads loses a prompt that is still being typed. The state comes before the task
+  // is there to see, so that a test that then stops the agent has the last word.
   state(id, existsSync(join(root, "prompts-get-lost")) ? "done" : "working");
+  save(task);
   console.log(JSON.stringify({ task: summary(task) }));
 } else if (verb === "send") {
   const t = find(words[0]);
@@ -87,7 +88,7 @@ if (verb === "new") {
     }
     if (isOff(workState(t))) fail(1, "the agent went away while waiting");
   }
-  // First, so that a test which read the message can have the agent stop.
+  // Before the message is there to see, so that a test that then stops the agent has the last word.
   state(t.id, "working");
   appendFileSync(join(root, `${t.id}.inbox`), JSON.stringify(text) + "\n");
   say("prompt_delivered");
