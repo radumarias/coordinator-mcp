@@ -247,7 +247,7 @@ async fn reviewers_hear_from_nobody_unless_they_ask() {
     let f = w.started(&lead, &[("api", &[])]).await;
     let (agent, coder) = w.coder("f1-api").await;
     let c = w.finish(&agent, &coder, "a.rs", "1").await;
-    let codex = w.agent("f1-api_r1-codex").await;
+    let codex = w.noted("f1-api_r1-codex").await;
     let message = json!({"feature": f, "agent": "api/codex", "text": "Go easy on it"});
     let refused = lead.call("message_agent", message.clone()).await.unwrap_err();
     assert!(refused.contains("reviewer"), "{refused}");

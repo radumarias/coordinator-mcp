@@ -200,13 +200,18 @@ impl World {
         Client::connect(&url, &token, person, protocol).await.unwrap()
     }
 
-    pub async fn coder(&self, name: &str) -> (Agent, Client) {
-        let a = self.agent(name).await;
-        // Termic has it a moment before the coordinator has noted that.
+    /// Waits for an agent that the coordinator knows. Termic has it a moment earlier.
+    pub async fn noted(&self, prefix: &str) -> Agent {
+        let a = self.agent(prefix).await;
         eventually("the coordinator to know it", async || {
             self.saved()["features"].to_string().contains(a.info["id"].as_str().unwrap()).then_some(())
         })
         .await;
+        a
+    }
+
+    pub async fn coder(&self, name: &str) -> (Agent, Client) {
+        let a = self.noted(name).await;
         let c = self.connect(&a, Person::CannotBeAsked, Protocol::Current).await;
         (a, c)
     }
