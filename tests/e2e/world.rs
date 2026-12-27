@@ -53,7 +53,9 @@ impl ClientHandler for Chat {
         request: ElicitRequestParams,
         _: RequestContext<RoleClient>,
     ) -> Result<ElicitResult, ErrorData> {
-        if let ElicitRequestParams::FormElicitationParams { message, .. } = request {
+        if let ElicitRequestParams::FormElicitationParams { message, requested_schema, .. } = request {
+            let schema = serde_json::to_value(requested_schema).unwrap();
+            assert_eq!(schema["properties"]["decision"]["enum"][0], "reject", "a stray Enter approves nothing");
             self.asked.lock().unwrap().push(message);
         }
         Ok(match *self.person.lock().unwrap() {
@@ -174,11 +176,32 @@ impl World {
         self.daemon.as_mut().unwrap().try_wait().unwrap().is_some()
     }
 
-    /// The questions that wait for the person, as the terminal shows them.
-    pub async fn questions(&self) -> String {
-        let admin = std::fs::read_to_string(self.home().join("admin.token")).unwrap();
+    fn admin_token(&self) -> String {
+        std::fs::read_to_string(self.home().join("admin.token")).unwrap().trim().into()
+    }
+
+    /// The questions that wait for the person, as the terminal gets them.
+    pub async fn questions(&self) -> Value {
         let url = format!("http://127.0.0.1:{}/admin/approvals", self.port);
-        reqwest::Client::new().get(url).bearer_auth(admin.trim()).send().await.unwrap().text().await.unwrap()
+        let answer = reqwest::Client::new().get(url).bearer_auth(self.admin_token()).send().await.unwrap();
+        serde_json::from_str(&answer.text().await.unwrap()).unwrap()
+    }
+
+    /// The person's yes in a terminal to a question as they read it, sent with this token or their own.
+    /// Returns the status.
+    pub async fn approve(&self, question: &Value, token: Option<&str>) -> u16 {
+        let url = format!("http://127.0.0.1:{}/admin/approvals/{}", self.port, question["id"]);
+        let answer = json!({"approve": true, "nonce": question["nonce"]});
+        let own = self.admin_token();
+        let request = reqwest::Client::new().post(url).bearer_auth(token.unwrap_or(&own)).json(&answer);
+        request.send().await.unwrap().status().as_u16()
+    }
+
+    /// Turns something on that the stand-in for Termic can do, until the file is removed.
+    pub fn termic_has(&self, what: &str) -> PathBuf {
+        let file = self.dir.path().join("termic").join(what);
+        std::fs::write(&file, "").unwrap();
+        file
     }
 
     pub fn kill_daemon(&mut self) {

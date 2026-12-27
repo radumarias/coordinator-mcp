@@ -100,28 +100,28 @@ fn a_round_opens_only_while_coding_and_only_on_a_new_commit() {
 #[test]
 fn merging_needs_a_complete_round_the_same_commit_and_no_open_blocker() {
     let mut t = coding();
-    assert!(t.merge_gate(C1, true).is_err());
+    assert!(t.merge_gate(C1, true, "main").is_err());
     t.open_round(C1, "main", &ALL).unwrap();
     t.submit_review(Provider::Claude, approve(C1, &[])).unwrap();
     t.submit_review(Provider::Codex, approve(C1, &[])).unwrap();
-    assert!(t.merge_gate(C1, true).unwrap_err().to_string().contains("1 of 3"));
+    assert!(t.merge_gate(C1, true, "main").unwrap_err().to_string().contains("1 of 3"));
     t.submit_review(Provider::Antigravity, approve(C1, &[])).unwrap();
-    assert!(t.merge_gate(C2, true).unwrap_err().to_string().contains("changed since"));
-    assert!(t.merge_gate(C1, false).unwrap_err().to_string().contains("uncommitted"));
-    assert_eq!(t.merge_gate(C1, true).unwrap(), C1);
+    assert!(t.merge_gate(C2, true, "main").unwrap_err().to_string().contains("changed since"));
+    assert!(t.merge_gate(C1, false, "main").unwrap_err().to_string().contains("uncommitted"));
+    assert_eq!(t.merge_gate(C1, true, "main").unwrap(), C1);
 }
 
 #[test]
 fn a_blocking_finding_stops_the_merge_until_it_is_waived() {
     let mut t = reviewed_with_a_blocker();
     let id = t.open_blockers()[0].id.clone();
-    let err = t.merge_gate(C1, true).unwrap_err().to_string();
+    let err = t.merge_gate(C1, true, "main").unwrap_err().to_string();
     assert!(err.contains(&id), "{err}");
     assert!(t.waive(&id, "  ").is_err(), "a waiver needs a reason");
     assert!(t.waive("F99", "why").is_err());
     t.waive(&id, "Known and accepted").unwrap();
     assert!(t.waive(&id, "again").is_err());
-    assert!(t.merge_gate(C1, true).is_ok());
+    assert!(t.merge_gate(C1, true, "main").is_ok());
 }
 
 #[test]
@@ -155,7 +155,7 @@ fn a_finding_closes_only_when_all_three_say_it_is_fixed() {
     assert!(t.open_blockers().is_empty());
     let f = t.findings.iter().find(|f| f.id == id).unwrap();
     assert_eq!(f.status, FindingStatus::Fixed { round: 2 });
-    assert!(t.merge_gate(C2, true).is_ok());
+    assert!(t.merge_gate(C2, true, "main").is_ok());
 }
 
 #[test]
@@ -205,7 +205,7 @@ fn nothing_left_to_change_brings_the_reviewed_commit_back() {
     t.waive(&id, "intended").unwrap();
     assert!(!t.settle(C2, "main"), "that commit has no reviews");
     assert!(t.settle(C1, "main"));
-    assert_eq!(t.merge_gate(C1, true).unwrap(), C1);
+    assert_eq!(t.merge_gate(C1, true, "main").unwrap(), C1);
 }
 
 #[test]
@@ -240,8 +240,8 @@ fn another_target_needs_another_round_of_the_same_commit() {
     for p in ALL {
         t.submit_review(p, approve(C1, &[])).unwrap();
     }
-    t.reviewed_for("main").unwrap();
-    let err = t.reviewed_for("release").unwrap_err().to_string();
+    t.merge_gate(C1, true, "main").unwrap();
+    let err = t.merge_gate(C1, false, "release").unwrap_err().to_string();
     assert!(err.contains("main") && err.contains("release"), "{err}");
     t.request_changes(&[], Some("for release")).unwrap();
     assert!(!t.settle(C1, "release"));

@@ -66,9 +66,10 @@ pub trait AgentRunner: Send + Sync {
     /// The agent with this id or name, unless it was never started or is archived. A person can
     /// change its name.
     async fn find(&self, agent: &str) -> Result<Option<Found>>;
-    /// Types a message to the agent once it has finished its current step. `reopen` brings back one
-    /// whose program doesn't run.
-    async fn send(&self, agent: &str, text: &str, reopen: bool) -> Result<()>;
+    /// Types a message to the agent once it has finished its current step, and returns when it was
+    /// typed. `reopen` brings back one whose program doesn't run. Returns `false`, and sends nothing,
+    /// while its tab asks the person something, because the message would answer that.
+    async fn send(&self, agent: &str, text: &str, reopen: bool) -> Result<bool>;
     async fn wait(&self, agent: &str, limit: Duration) -> Result<WaitOutcome>;
     /// Ends the agent's program and takes its token away. Its files stay. Returns the agent as it is
     /// known now, or nothing when it was never started or is archived.

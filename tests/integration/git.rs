@@ -1,15 +1,8 @@
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use coordinator_mcp::git::{self, MergeError};
 
-use crate::support::{commit, git, repo};
-
-fn script(path: PathBuf, text: &str) -> String {
-    std::fs::write(&path, format!("#!/bin/sh\n{text}\n")).unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-    path.to_str().unwrap().into()
-}
+use crate::support::{commit, git, repo, script};
 
 /// `main` with one commit more than the branch `work`, whose commit adds `a.txt`.
 fn two_branches(dir: &Path) -> (PathBuf, String) {
@@ -106,8 +99,9 @@ async fn a_reviewer_gets_a_repository_of_its_own() {
     let dir = tempfile::tempdir().unwrap();
     let (repo, c) = two_branches(dir.path());
     let base = git(&repo, &["merge-base", "main", &c]);
-    let at = dir.path().join("review");
-    git::add_review_copy(&repo, &at, &c, &base).await.unwrap();
+    let place = dir.path().join("review");
+    let at = git::add_review_copy(&repo, &place, &c, &base).await.unwrap();
+    assert_eq!(at, place.join("review"), "in a folder of its own, that a sandboxed reviewer can't make again");
     assert_eq!(git(&at, &["rev-parse", "HEAD"]), c);
     assert_eq!(git(&at, &["diff", "--name-only", &base, &c]), "a.txt");
     assert_eq!(git(&at, &["status", "--porcelain"]), "");
@@ -127,12 +121,14 @@ async fn a_reviewer_gets_a_repository_of_its_own() {
     git(&repo, &["worktree", "prune", "--expire", "now"]);
     assert_eq!(git(&repo, &["worktree", "list"]).lines().count(), 2, "Termic prunes while others are being made");
 
-    git::add_review_copy(&repo, &at, &c, &base).await.expect("a second time, after a restart");
+    git::add_review_copy(&repo, &place, &c, &base).await.expect("a second time, after a restart");
     assert!(!at.join("b.txt").exists());
-    git::remove_review_copy(&repo, &at).await.unwrap();
-    assert!(!at.exists());
+    git::remove_review_copy(&repo, &place).await.unwrap();
+    assert!(!place.exists());
+    let left = std::fs::read_dir(dir.path()).unwrap().map(|f| f.unwrap().file_name()).collect::<Vec<_>>();
+    assert_eq!(left, ["repo"], "nothing else stays");
     assert_eq!(git(&repo, &["worktree", "list"]).lines().count(), 1);
-    git::remove_review_copy(&repo, &at).await.expect("already gone is fine");
+    git::remove_review_copy(&repo, &place).await.expect("already gone is fine");
 }
 
 fn commit_as(repo: &Path, file: &str) {
@@ -151,8 +147,7 @@ async fn a_long_branch_comes_with_all_its_commits() {
         git(&repo, &["commit", "-q", "--allow-empty", "-m", &n.to_string()]);
     }
     let c = commit(&repo, "c.txt", "3");
-    let at = dir.path().join("review");
-    git::add_review_copy(&repo, &at, &c, &base).await.unwrap();
+    let at = git::add_review_copy(&repo, &dir.path().join("review"), &c, &base).await.unwrap();
     assert_eq!(git(&at, &["diff", "--name-only", &base, &c]), "c.txt");
 }
 
@@ -218,4 +213,63 @@ async fn files_in_lfs_are_whole_after_a_merge() {
     git(&repo, &["switch", "-q", "main"]);
     git::merge(&repo, "main", &c, "m").await.unwrap();
     assert_eq!(std::fs::read_to_string(repo.join("a.bin")).unwrap(), "whole\n");
+}
+
+#[tokio::test]
+async fn a_reviewer_gets_everything_from_a_partial_clone() {
+    let dir = tempfile::tempdir().unwrap();
+    let origin = repo(dir.path());
+    git(&origin, &["config", "uploadpack.allowFilter", "true"]);
+    commit(&origin, "README.md", "newer\n");
+    let partial = dir.path().join("partial");
+    let from = format!("file://{}", origin.display());
+    git(dir.path(), &["clone", "-q", "--filter=blob:none", &from, partial.to_str().unwrap()]);
+    let base = git(&partial, &["rev-parse", "HEAD"]);
+    git(&partial, &["config", "user.name", "Test"]);
+    git(&partial, &["config", "user.email", "test@example.com"]);
+    git(&partial, &["config", "commit.gpgsign", "false"]);
+    let c = commit(&partial, "a.txt", "1");
+    let at = git::add_review_copy(&partial, &dir.path().join("review"), &c, &base).await.unwrap();
+    assert_eq!(git(&at, &["show", "HEAD~2:README.md"]), "hello", "older files come too");
+}
+
+#[tokio::test]
+async fn a_merge_keeps_files_that_git_ignores() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = repo(dir.path());
+    commit(&repo, ".gitignore", ".env\n");
+    git(&repo, &["switch", "-q", "-c", "work"]);
+    std::fs::write(repo.join(".env"), "theirs").unwrap();
+    git(&repo, &["add", "--force", ".env"]);
+    git(&repo, &["commit", "-q", "-m", "Add .env"]);
+    let c = git(&repo, &["rev-parse", "HEAD"]);
+    git(&repo, &["switch", "-q", "main"]);
+    std::fs::write(repo.join(".env"), "mine").unwrap();
+    let before = git(&repo, &["rev-parse", "main"]);
+    let e = git::merge(&repo, "main", &c, "m").await.unwrap_err();
+    assert!(matches!(&e, MergeError::Other(e) if format!("{e:#}").contains(".env")), "{e:?}");
+    assert_eq!(std::fs::read_to_string(repo.join(".env")).unwrap(), "mine");
+    assert_eq!(git(&repo, &["rev-parse", "main"]), before);
+}
+
+#[tokio::test]
+async fn commits_on_no_branch_are_seen() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = repo(dir.path());
+    assert!(git::is_on_a_branch(&repo).await.unwrap());
+    git(&repo, &["switch", "-q", "--detach"]);
+    assert!(git::is_on_a_branch(&repo).await.unwrap(), "main still has it");
+    commit(&repo, "a.txt", "1");
+    assert!(!git::is_on_a_branch(&repo).await.unwrap());
+}
+
+#[tokio::test]
+async fn a_branch_is_named_so_that_no_tag_can_be_meant() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = repo(dir.path());
+    assert_eq!(git::clear_name(&repo, "main").await.unwrap(), "main");
+    git(&repo, &["tag", "main"]);
+    let name = git::clear_name(&repo, "main").await.unwrap();
+    git(&repo, &["branch", "new", &name]);
+    assert!(git::clear_name(&repo, "nope").await.is_err());
 }

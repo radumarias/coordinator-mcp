@@ -3,6 +3,7 @@
 #![allow(dead_code)]
 
 use std::net::TcpListener;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -22,6 +23,13 @@ pub fn free_port() -> u16 {
 pub fn signal(name: &str, pid: &str) -> bool {
     let mut kill = Command::new("kill");
     kill.args([name, pid]).stderr(Stdio::null()).status().unwrap().success()
+}
+
+/// Writes a shell script that can be run, and returns its path.
+pub fn script(path: PathBuf, text: &str) -> String {
+    std::fs::write(&path, format!("#!/bin/sh\n{text}\n")).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    path.to_str().unwrap().into()
 }
 
 /// Runs git in `dir` and returns what it printed. Panics when it fails.

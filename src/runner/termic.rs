@@ -8,8 +8,8 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use async_trait::async_trait;
 use serde_json::{Value, json};
-use tokio::io::AsyncWriteExt;
-use tokio::process::Command;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, Command};
 
 use super::{AgentRunner, Found, McpAccess, Place, StartSpec, WaitOutcome};
 use crate::model::{AgentRef, Provider};
@@ -20,6 +20,7 @@ use crate::text::plain;
 const NEEDS_INPUT: i32 = 3;
 const NOT_RUNNING: i32 = 4;
 const TIMED_OUT: i32 = 7;
+const NOT_DELIVERED: i32 = 9;
 
 /// How long any command but `wait` may take. Making a worktree can run a project's setup.
 const COMMAND_LIMIT: Duration = Duration::from_secs(300);
@@ -43,6 +44,9 @@ impl Answer {
         if self.code == NOT_RUNNING {
             return anyhow!("Termic is not running. Open it and try again ({said})");
         }
+        if self.code == NOT_DELIVERED {
+            return anyhow!("Termic lost a message before it was typed");
+        }
         anyhow!("termic {verb} failed: {said}")
     }
 }
@@ -57,7 +61,7 @@ impl TermicRunner {
         self
     }
 
-    async fn run(&self, dir: Option<&Path>, args: &[String], stdin: Option<&str>, limit: Duration) -> Result<Answer> {
+    async fn spawn(&self, dir: Option<&Path>, args: &[String], stdin: Option<&str>) -> Result<Child> {
         let mut command = Command::new(&self.command);
         command
             .args(args)
@@ -82,6 +86,11 @@ impl TermicRunner {
             // A command that fails early closes its input. What it says matters more than that.
             let _ = pipe.write_all(text.as_bytes()).await;
         }
+        Ok(child)
+    }
+
+    async fn run(&self, dir: Option<&Path>, args: &[String], stdin: Option<&str>, limit: Duration) -> Result<Answer> {
+        let child = self.spawn(dir, args, stdin).await?;
         let out = tokio::time::timeout(limit, child.wait_with_output())
             .await
             .with_context(|| format!("termic {} didn't answer", args[0]))??;
@@ -90,6 +99,21 @@ impl TermicRunner {
             stdout: String::from_utf8_lossy(&out.stdout).into(),
             stderr: String::from_utf8_lossy(&out.stderr).into(),
         })
+    }
+
+    /// Runs `termic send` until the message was typed. Termic would go on until the agent's answer to
+    /// it is complete.
+    async fn type_in(&self, args: &[String], text: &str) -> Result<Answer> {
+        let mut child = self.spawn(None, args, Some(text)).await?;
+        let mut events = BufReader::new(child.stdout.take().context("no output")?).lines();
+        while let Some(line) = events.next_line().await? {
+            if serde_json::from_str::<Value>(&line).is_ok_and(|e| e["event"] == "prompt_delivered") {
+                return Ok(Answer { code: 0, stdout: line, stderr: String::new() });
+            }
+        }
+        let mut stderr = String::new();
+        child.stderr.take().context("no output")?.read_to_string(&mut stderr).await?;
+        Ok(Answer { code: child.wait().await?.code().unwrap_or(-1), stdout: String::new(), stderr })
     }
 
     async fn status(&self, agent: &str) -> Result<Value> {
@@ -179,6 +203,12 @@ fn write_token_file(tokens: &Path, mcp: &McpAccess, spec: &StartSpec) -> Result<
     write_private(&token_file(tokens, &spec.name), content.to_string().as_bytes())
 }
 
+/// The tabs of a task in which an agent's program runs.
+fn running(task: &Value) -> impl Iterator<Item = &Value> {
+    let tabs = task["tabs"].as_array().into_iter().flatten();
+    tabs.filter(|t| t["kind"] == "agent" && t["live"] == true)
+}
+
 fn agent_ref(task: &Value) -> Result<AgentRef> {
     let field = |name: &str| {
         task[name].as_str().map(str::to_string).with_context(|| format!("termic left out the task's {name}"))
@@ -201,33 +231,48 @@ impl AgentRunner for TermicRunner {
     }
 
     async fn find(&self, agent: &str) -> Result<Option<Found>> {
-        let answer = self.check(None, &strings(&["list", "--json"]), None).await?;
-        let tasks = answer["tasks"].as_array().context("termic list left out the tasks")?;
-        let found = ["id", "name"].iter().find_map(|field| tasks.iter().find(|t| t[field] == agent));
-        let Some(task) = found else { return Ok(None) };
-        let agent = agent_ref(task)?;
-        let mut open = task["work_state"] != "inactive";
+        let task = match self.status(agent).await {
+            Ok(task) => task,
+            // Whether it is gone, or something else went wrong. The list takes Termic much longer.
+            Err(_) => {
+                let answer = self.check(None, &strings(&["list", "--json"]), None).await?;
+                let tasks = answer["tasks"].as_array().context("termic list left out the tasks")?;
+                let found = ["id", "name"].iter().find_map(|field| tasks.iter().find(|t| t[field] == agent));
+                let Some(found) = found else { return Ok(None) };
+                self.status(&agent_ref(found)?.id).await?
+            }
+        };
         // A program that ended leaves its tab open. Without the tabs, Termic doesn't know yet.
-        if open && let Some(tabs) = self.status(&agent.id).await?["tabs"].as_array() {
-            open = tabs.iter().any(|t| t["kind"] == "agent" && t["live"] == true);
-        }
-        Ok(Some(Found { agent, open }))
+        let open = task["work_state"] != "inactive" && (task["tabs"].is_null() || running(&task).next().is_some());
+        Ok(Some(Found { agent: agent_ref(&task)?, open }))
     }
 
-    async fn send(&self, agent: &str, text: &str, reopen: bool) -> Result<()> {
+    async fn send(&self, agent: &str, text: &str, reopen: bool) -> Result<bool> {
         ensure!(!text.trim().is_empty(), "there is nothing to send");
         let text = &plain(text);
+        let task = self.status(agent).await?;
+        if running(&task).any(|tab| tab["state"] == "waiting") {
+            return Ok(false);
+        }
+        // Only an agent whose tab has a state can be followed until the message was typed.
+        let follow = running(&task).all(|tab| !tab["state"].is_null());
         let send = async |how: &str| {
-            self.run(None, &strings(&["send", agent, how, "--json", "-p", "-"]), Some(text), COMMAND_LIMIT).await
+            let mut args = strings(&["send", agent, how, "-p", "-", "--output-format", "stream-json"]);
+            args.extend(follow.then(|| "--wait".into()));
+            self.type_in(&args, text).await
         };
         let mut a = send("--queue").await?;
-        if a.code != 0 && a.code != NOT_RUNNING && reopen {
+        if ![0, NEEDS_INPUT, NOT_RUNNING, NOT_DELIVERED].contains(&a.code) && reopen {
             let resumed = send("--resume").await?;
             if resumed.code == 0 {
                 a = resumed;
             }
         }
-        if a.code == 0 { Ok(()) } else { Err(a.error("send")) }
+        match a.code {
+            // The agent stopped at a prompt meanwhile. Termic keeps the message until the person answers.
+            0 | NEEDS_INPUT => Ok(true),
+            _ => Err(a.error("send")),
+        }
     }
 
     async fn wait(&self, agent: &str, limit: Duration) -> Result<WaitOutcome> {

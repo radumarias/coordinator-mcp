@@ -47,7 +47,7 @@ async fn an_agent_is_started_messaged_waited_for_and_stopped() {
     std::fs::write(&state, "unknown").unwrap();
     assert!(r.wait(&a.id, Duration::from_secs(5)).await.is_err());
 
-    r.send(&a.id, "- a note\nwith two lines", true).await.unwrap();
+    r.send(&a.id, "- a note\nwith two lines", true).await.expect("also without a sign when its turn ends");
     let inbox = std::fs::read_to_string(dir.path().join(format!("termic/{}.inbox", a.id))).unwrap();
     assert!(inbox.contains("- a note\\nwith two lines"), "{inbox}");
 
@@ -101,8 +101,8 @@ async fn a_reviewer_opens_in_the_folder_that_was_prepared() {
     let r = runner(dir.path());
     r.start(&StartSpec { name: "lead".into(), place: Place::MainCheckout, ..spec(&repo) }).await.unwrap();
     let c = coordinator_mcp::git::head(&repo).await.unwrap();
-    let path = repo.parent().unwrap().join("review");
-    coordinator_mcp::git::add_review_copy(&repo, &path, &c, &c).await.unwrap();
+    let place = repo.parent().unwrap().join("review");
+    let path = coordinator_mcp::git::add_review_copy(&repo, &place, &c, &c).await.unwrap();
     let review = StartSpec { place: Place::Existing { path: path.clone() }, sandboxed: true, ..spec(&repo) };
     let a = r.start(&review).await.unwrap();
     assert_eq!(a.path, path);
@@ -110,8 +110,39 @@ async fn a_reviewer_opens_in_the_folder_that_was_prepared() {
     r.remove(&a).await.unwrap();
     assert!(!path.exists());
 
-    coordinator_mcp::git::add_review_copy(&repo, &path, &c, &c).await.unwrap();
+    coordinator_mcp::git::add_review_copy(&repo, &place, &c, &c).await.unwrap();
     std::fs::write(dir.path().join("termic/docker-by-default"), "").unwrap();
     let a = r.start(&review).await.unwrap();
     assert_eq!(r.is_sandboxed(&a).await.unwrap(), !r.isolates(), "where there is no sandbox, none can be missing");
+}
+
+#[tokio::test]
+async fn a_message_never_answers_an_open_prompt() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = repo(dir.path());
+    let r = runner(dir.path());
+    let a = r.start(&spec(&repo)).await.unwrap();
+    let file = |ext: &str| dir.path().join(format!("termic/{}.{ext}", a.id));
+    std::fs::write(file("state"), "needs_input").unwrap();
+    assert!(!r.send(&a.id, "news", true).await.unwrap(), "it isn't sent");
+    assert!(!file("inbox").exists());
+    std::fs::write(file("state"), "done").unwrap();
+    assert!(r.send(&a.id, "news", true).await.unwrap());
+    assert!(std::fs::read_to_string(file("inbox")).unwrap().contains("news"));
+}
+
+#[tokio::test]
+async fn a_message_counts_as_sent_only_once_it_was_typed() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = repo(dir.path());
+    let r = runner(dir.path());
+    let a = r.start(&spec(&repo)).await.unwrap();
+    let termic = dir.path().join("termic");
+    std::fs::write(termic.join("queues"), "").unwrap();
+    std::fs::write(termic.join("reloads"), "").unwrap();
+    let lost = format!("{:#}", r.send(&a.id, "news", true).await.unwrap_err());
+    assert!(lost.contains("lost"), "{lost}");
+    std::fs::remove_file(termic.join("reloads")).unwrap();
+    let early = tokio::time::timeout(Duration::from_millis(500), r.send(&a.id, "news", true)).await;
+    assert!(early.is_err(), "it waits while the agent works");
 }

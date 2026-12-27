@@ -33,13 +33,25 @@ enum Job {
     Stop(Retired),
 }
 
+enum PutAway {
+    Removed,
+    /// Stopped, with its files still in this folder.
+    Kept(PathBuf),
+    /// Termic doesn't have it.
+    NotThere,
+}
+
 impl Job {
     fn name(&self) -> String {
         match self {
             Job::Start(seat) | Job::Watch(seat) => seat.board_key(),
             Job::Deliver(to) => format!("deliver to {to:?}"),
-            Job::Stop(r) => format!("stop {}", r.agent.id),
+            Job::Stop(r) => Job::stop_name(&r.agent.id),
         }
+    }
+
+    fn stop_name(agent: &str) -> String {
+        format!("stop {agent}")
     }
 }
 
@@ -128,7 +140,24 @@ impl Coordinator {
             Some((f.clone(), f.task(&seat.task).ok()?.clone(), s.lead(&f.lead).ok()?.clone(), name))
         });
         let Some((f, t, lead, name)) = place.await else { return Ok(()) };
+        // When the plan is cancelled now, stopping it waits until Termic has made it.
+        let stop = Job::stop_name(&name);
+        self.busy.lock().unwrap().insert(stop.clone());
         let started = self.try_start(seat, &f, &t, &lead, &name).await;
+        let noted = self.note_start(seat, &f, &t, &lead, name, started).await;
+        self.busy.lock().unwrap().remove(&stop);
+        noted
+    }
+
+    async fn note_start(
+        &self,
+        seat: &Seat,
+        f: &Feature,
+        t: &Task,
+        lead: &Lead,
+        name: String,
+        started: Result<AgentRef>,
+    ) -> Result<()> {
         self.store
             .update(|s| {
                 let Some(worker) = seat.find_mut(s) else {
@@ -143,7 +172,7 @@ impl Coordinator {
                         worker.watch = fresh_watch();
                         board_view::taken(s, seat);
                         if seat.reviewer.is_none() {
-                            board_view::say(s, &f, COORDINATOR, None, format!("{} works on {}.", t.coder, t.key));
+                            board_view::say(s, f, COORDINATOR, None, format!("{} works on {}.", t.coder, t.key));
                         }
                         Ok(())
                     }
@@ -201,7 +230,7 @@ impl Coordinator {
             repo: lead.repo.clone(),
             provider: t.coder,
             prompt: prompts::coder(f, t),
-            place: Place::NewWorktree { base: lead.target.clone() },
+            place: Place::NewWorktree { base: git::clear_name(&lead.repo, &lead.target).await? },
             mcp: Some(McpAccess { url: format!("{}/agent", self.config.url()), token }),
             sandboxed: false,
             yolo: true,
@@ -219,9 +248,8 @@ impl Coordinator {
         self.check_isolation()?;
         let round = t.round().context("no round is open")?;
         let commit = &round.commit;
-        let path = self.review_folder(&name);
         let base = git::merge_base(&lead.repo, &round.target, commit).await?;
-        git::add_review_copy(&lead.repo, &path, commit, &base).await?;
+        let path = git::add_review_copy(&lead.repo, &self.review_place(&name), commit, &base).await?;
         ReviewFolder(path.clone()).clear();
         Ok(StartSpec {
             name,
@@ -235,8 +263,8 @@ impl Coordinator {
         })
     }
 
-    /// The folder a reviewer works in.
-    fn review_folder(&self, agent: &str) -> PathBuf {
+    /// The folder that holds a reviewer's own.
+    fn review_place(&self, agent: &str) -> PathBuf {
         self.home.join("worktrees").join(agent)
     }
 
@@ -429,8 +457,10 @@ impl Coordinator {
                 Some(agent) => self.runner.send(&agent.id, &text, !matches!(to, Recipient::Reviewer(_))).await,
                 None => Err(anyhow::anyhow!("no lead is running")),
             };
-            if let Err(e) = sent {
-                if failed == 0 {
+            if !matches!(sent, Ok(true)) {
+                if let Err(e) = sent
+                    && failed == 0
+                {
                     tracing::warn!("couldn't deliver a message, and will keep trying: {e:#}");
                 }
                 failed += 1;
@@ -454,19 +484,32 @@ impl Coordinator {
         let result = self.put_away(&retired.agent, retired.review_of.as_deref()).await;
         let attempts = retired.attempts + 1;
         let tab = &retired.agent.name;
+        let again = match &result {
+            // All these looks together take longer than any start.
+            Ok(PutAway::NotThere) => retired.agent.is_unheard() && attempts <= LONG,
+            Ok(_) => false,
+            Err(_) => true,
+        };
         self.store
             .update(|s| {
                 let Some(i) = s.retired.iter().position(|r| r.agent == retired.agent) else { return Ok(()) };
                 let news = match &result {
-                    Ok(kept) => {
+                    // Termic may still be making it.
+                    Ok(PutAway::NotThere) if again => {
+                        s.retired[i].attempts = attempts;
+                        None
+                    }
+                    Ok(PutAway::NotThere | PutAway::Removed) => {
                         s.retired.remove(i);
-                        kept.as_ref().map(|path| {
-                            let path = path.display();
-                            format!(
-                                "The coder in the Termic tab {tab} had uncommitted work. It is stopped, and the work \
-                                 is in {path}."
-                            )
-                        })
+                        None
+                    }
+                    Ok(PutAway::Kept(path)) => {
+                        s.retired.remove(i);
+                        let path = path.display();
+                        Some(format!(
+                            "The coder in the Termic tab {tab} had work that is on no branch. It is stopped, and the \
+                             work is in {path}."
+                        ))
                     }
                     Err(e) => {
                         tracing::warn!("couldn't stop {tab}: {e:#}");
@@ -481,31 +524,30 @@ impl Coordinator {
                 Ok(())
             })
             .await?;
-        if result.is_err() {
+        if again {
             tokio::time::sleep(self.pause() * LONG.min(attempts)).await;
         }
         Ok(())
     }
 
-    /// Ends an agent and removes its files. A coder's folder stays when work in it isn't committed,
-    /// and is returned. `review_of` is the repository of a reviewer.
-    async fn put_away(&self, agent: &AgentRef, review_of: Option<&Path>) -> Result<Option<PathBuf>> {
+    /// Ends an agent and removes its files. A coder's folder stays when it holds work that is on no
+    /// branch. `review_of` is the repository of a reviewer.
+    async fn put_away(&self, agent: &AgentRef, review_of: Option<&Path>) -> Result<PutAway> {
         // Before anything else, so that it changes nothing after the look at its folder.
         let stopped = self.runner.stop(agent).await?;
         if let Some(repo) = review_of {
             // Before Termic archives it, because that runs the project's archive script in this folder
             // and outside the sandbox.
-            git::remove_review_copy(repo, &self.review_folder(&agent.name)).await?;
+            git::remove_review_copy(repo, &self.review_place(&agent.name)).await?;
         } else if let Some(coder) = &stopped
             && coder.path.exists()
-            && !git::is_clean(&coder.path).await?
+            && !(git::is_clean(&coder.path).await? && git::is_on_a_branch(&coder.path).await?)
         {
-            return Ok(Some(coder.path.clone()));
+            return Ok(PutAway::Kept(coder.path.clone()));
         }
-        if let Some(stopped) = stopped {
-            self.runner.remove(&stopped).await?;
-        }
-        Ok(None)
+        let Some(stopped) = stopped else { return Ok(PutAway::NotThere) };
+        self.runner.remove(&stopped).await?;
+        Ok(PutAway::Removed)
     }
 }
 
