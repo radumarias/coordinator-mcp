@@ -34,7 +34,8 @@ cargo install --git https://github.com/radumarias/coordinator-mcp
 coord serve
 ```
 
-Leave that running. The first start downloads Board. Then, in another terminal:
+Leave that running. Ctrl-C stops it, after a merge that has begun. Press it twice not to wait for that.
+The first start downloads Board. Then, in another terminal:
 
 ```sh
 cd your-repository
@@ -88,8 +89,9 @@ It isn't a wall against a hostile agent on your own account.
 - The lead and the coders run as you, outside a sandbox. One that set out to could read `~/.coord`, including sealed reviews and the tokens there, or run git itself. Protect your main branch on GitHub if that matters.
 - Coders run without asking for permission at each step.
 - A sandboxed reviewer works in a small repository of its own, with the commit and the last 50 before the branch. It can't change your repository, and it can't read the other reviewers' folders or the rest of `~/.coord`. Files in Git LFS are only pointers there. A Claude reviewer may be able to read Claude Code's own history in `~/.claude`.
-- Don't restart a reviewer's closed tab by hand. Termic would work out its sandbox again, from a folder the reviewer could have changed. The coordinator starts another reviewer instead.
+- Don't restart a reviewer by hand when its tab was closed or its program ended. Termic would work out its sandbox again, from a folder the reviewer could have changed. The coordinator starts another reviewer instead.
 - Termic's sandbox leaves some of your own files writable to agents, such as `~/.gitconfig` and `~/.zshrc`.
+- A project's archive script finds a reviewer's folder already gone, because Termic runs that script outside the sandbox.
 - Merges run none of the repository's git hooks.
 - What the coordinator knows is in `~/.coord/state.json`. Board shows it. Changing a task on Board by hand changes nothing else.
 

@@ -51,9 +51,14 @@ async fn an_agent_is_started_messaged_waited_for_and_stopped() {
     let inbox = std::fs::read_to_string(dir.path().join(format!("termic/{}.inbox", a.id))).unwrap();
     assert!(inbox.contains("- a note\\nwith two lines"), "{inbox}");
 
-    r.stop(&a).await.unwrap();
-    assert!(!a.path.exists());
+    let stopped = r.stop(&a).await.unwrap().unwrap();
+    assert_eq!(stopped, a);
+    assert!(a.path.exists(), "only its program ends");
     assert!(!token_file.exists(), "its token goes with it");
+    assert!(!r.find(&a.id).await.unwrap().unwrap().open);
+    r.remove(&a).await.unwrap();
+    assert!(!a.path.exists());
+    assert!(r.stop(&a).await.unwrap().is_none(), "already archived is fine");
 }
 
 #[tokio::test]
@@ -67,6 +72,8 @@ async fn an_agent_started_before_a_crash_is_found_again() {
     assert_eq!(r.find(&a.id).await.unwrap().unwrap().agent, a, "also by its id");
     std::fs::write(dir.path().join(format!("termic/{}.state", a.id)), "inactive").unwrap();
     assert!(!r.find("f1-api").await.unwrap().unwrap().open, "its tab was closed");
+    std::fs::write(dir.path().join(format!("termic/{}.state", a.id)), "exited").unwrap();
+    assert!(!r.find("f1-api").await.unwrap().unwrap().open, "its program ended, and its tab is still there");
     assert!(r.send(&a.id, "are you there?", false).await.is_err());
     r.send(&a.id, "are you there?", true).await.expect("a message opens it again");
     assert!(r.find("f1-api").await.unwrap().unwrap().open);
@@ -100,13 +107,11 @@ async fn a_reviewer_opens_in_the_folder_that_was_prepared() {
     let a = r.start(&review).await.unwrap();
     assert_eq!(a.path, path);
     assert!(r.is_sandboxed(&a).await.unwrap());
-    r.stop(&a).await.unwrap();
+    r.remove(&a).await.unwrap();
     assert!(!path.exists());
 
     coordinator_mcp::git::add_review_copy(&repo, &path, &c, &c).await.unwrap();
     std::fs::write(dir.path().join("termic/docker-by-default"), "").unwrap();
     let a = r.start(&review).await.unwrap();
     assert_eq!(r.is_sandboxed(&a).await.unwrap(), !r.isolates(), "where there is no sandbox, none can be missing");
-    r.stop(&a).await.unwrap();
-    r.stop(&a).await.expect("already archived is fine");
 }

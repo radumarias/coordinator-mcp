@@ -1,14 +1,14 @@
 //! The background work: starts agents when their turn comes, watches them, collects reviews,
 //! delivers messages, and stops agents whose work is over.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, bail};
 
 use super::seat::Seat;
-use super::{COORDINATOR, Coordinator, ask, board_view, fresh_watch, new_token, new_uid, now, token_sha};
+use super::{COORDINATOR, Coordinator, ask, board_view, fresh_watch, new_token, now, token_sha};
 use crate::git;
 use crate::model::{
     AgentRef, Feature, FeatureState, Lead, Phase, Provider, Recipient, Retired, State, Task, Watch, Worker,
@@ -22,7 +22,7 @@ const PAUSE: Duration = Duration::from_secs(5);
 /// How many pauses to take at once where nothing changes until a person does something.
 const LONG: u32 = 12;
 /// A wait that took this long means the agent was working.
-const WORKED: Duration = Duration::from_secs(1);
+const WORKED: Duration = Duration::from_secs(3);
 const STOP_ATTEMPTS: u32 = 5;
 
 #[derive(Debug, Clone)]
@@ -124,72 +124,67 @@ impl Coordinator {
     async fn start(&self, seat: &Seat) -> Result<()> {
         let place = self.store.read(|s| {
             let f = s.feature(&seat.feature).ok()?;
-            Some((f.lead.clone(), AgentRef::named(seat.agent_name(f, seat.find(s)?))))
+            let name = seat.agent_name(f, seat.find(s)?);
+            Some((f.clone(), f.task(&seat.task).ok()?.clone(), s.lead(&f.lead).ok()?.clone(), name))
         });
-        let Some((lead, unheard)) = place.await else { return Ok(()) };
-        match self.try_start(seat, &unheard.name).await {
-            Ok(()) => Ok(()),
-            Err(e) => {
-                let why = format!("couldn't be started: {e:#}");
-                self.store
-                    .update(|s| {
-                        let Some(w) = seat.find_mut(s) else {
-                            // The plan was cancelled in the meantime. It may have started all the same.
-                            s.retire(&lead, unheard, seat.reviewer.is_some());
-                            return Ok(());
-                        };
-                        w.watch.attempts += 1;
-                        w.watch.since = now();
-                        set_attention(s, seat, Some(why))
-                    })
-                    .await
-            }
-        }
-    }
-
-    async fn try_start(&self, seat: &Seat, name: &str) -> Result<()> {
-        let (f, t, lead) = self
-            .store
-            .read(|s| {
-                let f = s.feature(&seat.feature)?;
-                anyhow::Ok((f.clone(), f.task(&seat.task)?.clone(), s.lead(&f.lead)?.clone()))
-            })
-            .await?;
-        // It may be there already, if the coordinator went down just after starting it.
-        let agent = match self.runner.find(name).await? {
-            Some(found) => found.agent,
-            None => {
-                let spec = match seat.reviewer {
-                    None => self.coder_spec(name.into(), &f, &t, &lead).await?,
-                    Some(provider) => self.reviewer_spec(name.into(), &f, &t, &lead, provider).await?,
-                };
-                self.runner.start(&spec).await?
-            }
-        };
-        if seat.reviewer.is_some() && !self.runner.is_sandboxed(&agent).await? {
-            self.runner.stop(&agent).await?;
-            bail!(
-                "Termic didn't use its own sandbox. If this project runs in Docker by default, turn that off in the \
-                 project's settings in Termic"
-            );
-        }
+        let Some((f, t, lead, name)) = place.await else { return Ok(()) };
+        let started = self.try_start(seat, &f, &t, &lead, &name).await;
         self.store
             .update(|s| {
-                match seat.find_mut(s) {
-                    Some(worker) => {
+                let Some(worker) = seat.find_mut(s) else {
+                    // The plan was cancelled in the meantime. One that failed may have started all the same.
+                    let agent = started.unwrap_or_else(|_| AgentRef::named(name));
+                    s.retire(&lead.id, agent, seat.reviewer.is_some());
+                    return Ok(());
+                };
+                match started {
+                    Ok(agent) => {
                         worker.agent = Some(agent);
                         worker.watch = fresh_watch();
                         board_view::taken(s, seat);
                         if seat.reviewer.is_none() {
                             board_view::say(s, &f, COORDINATOR, None, format!("{} works on {}.", t.coder, t.key));
                         }
+                        Ok(())
                     }
-                    // The plan was cancelled in the meantime.
-                    None => s.retire(&f.lead, agent, seat.reviewer.is_some()),
+                    Err(e) => {
+                        worker.watch.attempts += 1;
+                        worker.watch.since = now();
+                        set_attention(s, seat, Some(format!("couldn't be started: {e:#}")))
+                    }
                 }
-                Ok(())
             })
             .await
+    }
+
+    async fn try_start(&self, seat: &Seat, f: &Feature, t: &Task, lead: &Lead, name: &str) -> Result<AgentRef> {
+        // It may be there already, if the coordinator went down just after starting it.
+        let agent = match self.runner.find(name).await? {
+            Some(found) => found.agent,
+            None => {
+                let spec = match seat.reviewer {
+                    None => self.coder_spec(name.into(), f, t, lead).await?,
+                    Some(provider) => self.reviewer_spec(name.into(), f, t, lead, provider).await?,
+                };
+                self.store
+                    .update(|s| {
+                        if let Some(worker) = seat.find_mut(s) {
+                            worker.prompt = Some(spec.prompt.clone());
+                        }
+                        Ok(())
+                    })
+                    .await?;
+                self.runner.start(&spec).await?
+            }
+        };
+        if seat.reviewer.is_some() && !self.runner.is_sandboxed(&agent).await? {
+            self.put_away(&agent, Some(&lead.repo)).await?;
+            bail!(
+                "Termic didn't use its own sandbox. If this project runs in Docker by default, turn that off in the \
+                 project's settings in Termic"
+            );
+        }
+        Ok(agent)
     }
 
     async fn coder_spec(&self, name: String, f: &Feature, t: &Task, lead: &Lead) -> Result<StartSpec> {
@@ -222,9 +217,10 @@ impl Coordinator {
         provider: Provider,
     ) -> Result<StartSpec> {
         self.check_isolation()?;
-        let commit = &t.round().context("no round is open")?.commit;
+        let round = t.round().context("no round is open")?;
+        let commit = &round.commit;
         let path = self.review_folder(&name);
-        let base = git::merge_base(&lead.repo, &lead.target, commit).await?;
+        let base = git::merge_base(&lead.repo, &round.target, commit).await?;
         git::add_review_copy(&lead.repo, &path, commit, &base).await?;
         ReviewFolder(path.clone()).clear();
         Ok(StartSpec {
@@ -253,10 +249,17 @@ impl Coordinator {
         let mut idle_since = Instant::now();
         loop {
             let began = Instant::now();
-            let Some((agent, _)) = self.watched(seat).await else { return Ok(()) };
+            let Some((agent, worker)) = self.watched(seat).await else { return Ok(()) };
             let outcome = self.runner.wait(&agent.id, Duration::from_secs(timing.wait_secs)).await;
-            if began.elapsed() > WORKED {
+            if matches!(outcome, Ok(WaitOutcome::Running)) || began.elapsed() > WORKED {
                 idle_since = Instant::now();
+                if outcome.is_ok() && worker.prompt.is_some() {
+                    self.change(|s| {
+                        seat.find_mut(s).into_iter().for_each(|w| w.prompt = None);
+                        Ok(())
+                    })
+                    .await?;
+                }
             }
             let mut reminder = prompts::remind_coder();
             if seat.reviewer.is_some() && !matches!(outcome, Ok(WaitOutcome::Running)) {
@@ -268,20 +271,27 @@ impl Coordinator {
             let outcome = match outcome {
                 Ok(outcome) => Ok(outcome),
                 Err(e) => match self.runner.find(&agent.id).await {
-                    Ok(found) if seat.reviewer.is_some() && found.as_ref().is_none_or(|f| !f.open) => {
- return self.replace(seat, agent).await;
- }
-                    Ok(None) => Err(
-                        "was archived in Termic. Its branch is still there. To go on, cancel the plan and draft a new one"
-                            .to_string(),
-                    ),
-                    // Its tab was closed. A reminder opens it again.
+                    Ok(None) if seat.reviewer.is_some() => return self.replace(seat, agent).await,
+                    Ok(None) => {
+                        let how = "To go on, cancel the plan and draft a new one";
+                        Err(format!("was archived in Termic. Its branch is still there. {how}"))
+                    }
+                    // A reminder brings it back.
                     Ok(Some(found)) if !found.open => Ok(WaitOutcome::Stopped),
                     _ => Err(format!("can't be watched: {e:#}")),
                 },
             };
-            let Some((_, watch)) = self.watched(seat).await else { return Ok(()) };
+            let Some((_, worker)) = self.watched(seat).await else { return Ok(()) };
+            let watch = worker.watch;
             let idle = idle_since.elapsed().min(Duration::from_millis(now().saturating_sub(watch.since)));
+            // A reviewer isn't brought back, because Termic would work out its sandbox anew.
+            if seat.reviewer.is_some()
+                && idle >= nudge_after
+                && matches!(outcome, Ok(WaitOutcome::Stopped))
+                && matches!(self.runner.find(&agent.id).await, Ok(found) if found.as_ref().is_none_or(|f| !f.open))
+            {
+                return self.replace(seat, agent).await;
+            }
             let attention = match outcome {
                 Ok(WaitOutcome::Running) => None,
                 Ok(WaitOutcome::NeedsInput) => Some("waits for input".to_string()),
@@ -293,7 +303,8 @@ impl Coordinator {
                 }
                 Ok(WaitOutcome::Stopped) => {
                     if idle >= nudge_after {
-                        self.remind(seat, agent, reminder).await?;
+                        // One that never began may not have its prompt.
+                        self.remind(seat, agent, worker.prompt.unwrap_or(reminder)).await?;
                     }
                     None
                 }
@@ -306,24 +317,33 @@ impl Coordinator {
         }
     }
 
-    /// The agent in this seat, while it is there and hasn't asked anything.
-    async fn watched(&self, seat: &Seat) -> Option<(AgentRef, Watch)> {
+    /// Who is in this seat, while an agent is there and hasn't asked anything.
+    async fn watched(&self, seat: &Seat) -> Option<(AgentRef, Worker)> {
         self.store
             .read(|s| {
                 let w = seat.find(s).filter(|w| w.question.is_none())?;
-                Some((w.agent.clone()?, w.watch.clone()))
+                Some((w.agent.clone()?, w.clone()))
             })
             .await
     }
 
     /// Has another reviewer take over from one that is gone.
     async fn replace(&self, seat: &Seat, gone: AgentRef) -> Result<()> {
+        let provider = seat.reviewer.context("not a reviewer")?;
         self.change(|s| {
             let lead = s.feature(&seat.feature)?.lead.clone();
-            if let Some(w) = seat.find_mut(s) {
-                let watch = Watch { since: now(), attempts: w.replaced, attention: None };
-                *w = Worker { replaced: w.replaced + 1, suffix: format!("-{}", new_uid()), watch, ..Worker::default() };
-                s.retire(&lead, gone, true);
+            let Some(w) = seat.find_mut(s) else { return Ok(()) };
+            let times = w.replaced + 1;
+            // Each one waits longer for its start than the one before.
+            let watch = Watch { attempts: w.replaced, ..fresh_watch() };
+            *w = Worker { replaced: times, watch, ..Worker::reviewer() };
+            s.retire(&lead, gone, true);
+            if times == self.config.timing.max_nudges {
+                let text = format!(
+                    "{seat} ended {times} times without a review. Another one is started each time, but a person \
+                     should check that {provider} works and is signed in."
+                );
+                s.tell_lead(&lead, prompts::notice(&text));
             }
             Ok(())
         })
@@ -431,22 +451,32 @@ impl Coordinator {
     // Stopping.
 
     async fn stop(&self, retired: &Retired) -> Result<()> {
-        let result = self.try_stop(retired).await;
+        let result = self.put_away(&retired.agent, retired.review_of.as_deref()).await;
         let attempts = retired.attempts + 1;
+        let tab = &retired.agent.name;
         self.store
             .update(|s| {
                 let Some(i) = s.retired.iter().position(|r| r.agent == retired.agent) else { return Ok(()) };
-                match &result {
-                    Ok(()) => drop(s.retired.remove(i)),
-                    Err(e) => {
-                        tracing::warn!("couldn't stop {}: {e:#}", retired.agent.name);
-                        s.retired[i].attempts = attempts;
-                        if attempts == STOP_ATTEMPTS {
-                            let tab = &retired.agent.name;
-                            let text = format!("The Termic tab {tab} can't be closed yet: {e:#}. It is tried again.");
-                            s.tell_lead(&retired.lead, prompts::notice(&text));
-                        }
+                let news = match &result {
+                    Ok(kept) => {
+                        s.retired.remove(i);
+                        kept.as_ref().map(|path| {
+                            let path = path.display();
+                            format!(
+                                "The coder in the Termic tab {tab} had uncommitted work. It is stopped, and the work \
+                                 is in {path}."
+                            )
+                        })
                     }
+                    Err(e) => {
+                        tracing::warn!("couldn't stop {tab}: {e:#}");
+                        s.retired[i].attempts = attempts;
+                        let tell = attempts == STOP_ATTEMPTS;
+                        tell.then(|| format!("The Termic tab {tab} can't be closed yet: {e:#}. It is tried again."))
+                    }
+                };
+                if let Some(news) = news {
+                    s.tell_lead(&retired.lead, prompts::notice(&news));
                 }
                 Ok(())
             })
@@ -457,21 +487,25 @@ impl Coordinator {
         Ok(())
     }
 
-    async fn try_stop(&self, retired: &Retired) -> Result<()> {
-        let agent = &retired.agent;
-        if retired.review_of.is_none()
-            && let Some(found) = self.runner.find(&agent.id).await?
-            && found.agent.path.exists()
-        {
-            // Stopping it deletes its worktree.
-            let path = &found.agent.path;
-            ensure!(git::is_clean(path).await?, "{} has uncommitted work", path.display());
-        }
-        self.runner.stop(agent).await?;
-        if let Some(repo) = &retired.review_of {
+    /// Ends an agent and removes its files. A coder's folder stays when work in it isn't committed,
+    /// and is returned. `review_of` is the repository of a reviewer.
+    async fn put_away(&self, agent: &AgentRef, review_of: Option<&Path>) -> Result<Option<PathBuf>> {
+        // Before anything else, so that it changes nothing after the look at its folder.
+        let stopped = self.runner.stop(agent).await?;
+        if let Some(repo) = review_of {
+            // Before Termic archives it, because that runs the project's archive script in this folder
+            // and outside the sandbox.
             git::remove_review_copy(repo, &self.review_folder(&agent.name)).await?;
+        } else if let Some(coder) = &stopped
+            && coder.path.exists()
+            && !git::is_clean(&coder.path).await?
+        {
+            return Ok(Some(coder.path.clone()));
         }
-        Ok(())
+        if let Some(stopped) = stopped {
+            self.runner.remove(&stopped).await?;
+        }
+        Ok(None)
     }
 }
 

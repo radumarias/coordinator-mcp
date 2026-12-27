@@ -2,6 +2,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use tokio::process::Command;
@@ -24,8 +25,11 @@ impl From<anyhow::Error> for MergeError {
     }
 }
 
+/// How long one git command may take. One can hang on a passphrase that nobody types.
+const LIMIT: Duration = Duration::from_secs(300);
+
 async fn run(dir: &Path, args: &[&str]) -> Result<Output> {
-    Command::new("git")
+    let done = Command::new("git")
         .current_dir(dir)
         // The repository's hooks are for the people who work in it. A file system monitor is a program
         // too, and Termic's sandbox lets agents write the person's own git settings.
@@ -39,17 +43,16 @@ async fn run(dir: &Path, args: &[&str]) -> Result<Output> {
         // Ctrl-C in the coordinator's terminal must not cut a merge short.
         .process_group(0)
         .kill_on_drop(true)
-        .output()
-        .await
-        .context("can't run git")
+        .output();
+    let out = tokio::time::timeout(LIMIT, done).await;
+    out.with_context(|| format!("git didn't finish in {} seconds", LIMIT.as_secs()))?.context("can't run git")
 }
 
 async fn git(dir: &Path, args: &[&str]) -> Result<String> {
     let out = run(dir, args).await?;
     if !out.status.success() {
         // Past the settings that come first.
-        let verb = args.iter().find(|a| a.bytes().all(|b| b.is_ascii_lowercase() || b == b'-') && !a.starts_with('-'));
-        let verb = verb.copied().unwrap_or_default();
+        let verb = args.iter().find(|a| !a.starts_with('-') && !a.contains('=')).copied().unwrap_or_default();
         bail!("git {verb} failed: {}", String::from_utf8_lossy(&out.stderr).trim());
     }
     Ok(String::from_utf8_lossy(&out.stdout).trim_end().to_string())
@@ -80,8 +83,9 @@ pub async fn checkout(dir: &Path) -> Result<(PathBuf, Option<String>)> {
         let list = git(dir, &["worktree", "list", "--porcelain"]).await?;
         list.lines().next().and_then(|l| l.strip_prefix("worktree ")).context("no worktree")?.to_string()
     };
-    let branch = git(Path::new(&main), &["symbolic-ref", "--short", "HEAD"]).await.ok();
-    Ok((main.into(), branch))
+    // The short form says heads/main when there is a tag called main.
+    let branch = git(Path::new(&main), &["symbolic-ref", "HEAD"]).await.ok();
+    Ok((main.into(), branch.and_then(|b| b.strip_prefix("refs/heads/").map(Into::into))))
 }
 
 pub async fn is_branch(repo: &Path, name: &str) -> Result<bool> {

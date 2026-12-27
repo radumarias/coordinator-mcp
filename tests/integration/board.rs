@@ -81,3 +81,28 @@ async fn a_board_that_is_down_is_a_different_error_from_a_refusal() {
     drop(server);
     assert!(matches!(b.task_state("1").await, Err(BoardError::Unavailable(_))));
 }
+
+#[tokio::test]
+async fn a_message_deleted_on_board_hides_no_others() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path());
+    let b = client(&server);
+    let thread = b.start_thread("m0", "coord/f1", "lead", "Feature f1").await.unwrap();
+    b.reply("m1", &thread, "f1/api", "joined").await.unwrap();
+    b.inbox("f1/api").await.unwrap();
+    let to = b.mention("f1/api").await.unwrap();
+    let first = b.reply("m2", &thread, "f1/ui", &format!("{to} one")).await.unwrap();
+    b.reply("m3", &thread, "f1/ui", &format!("{to} two")).await.unwrap();
+    b.reply("m4", &thread, "f1/ui", &format!("{to} three")).await.unwrap();
+    let saved = std::fs::read_dir(server.config_home.join("board/local")).unwrap().next().unwrap().unwrap();
+    let saved: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(saved.path()).unwrap()).unwrap();
+    let delete = reqwest::Client::new()
+        .post(format!("{}/messages/{first}/delete", server.url))
+        .bearer_auth(saved["token"].as_str().unwrap())
+        .header("x-board-profile", "f1/ui")
+        .json(&serde_json::json!({}));
+    assert!(delete.send().await.unwrap().status().is_success());
+    let news = b.inbox("f1/api").await.unwrap();
+    assert_eq!(news.len(), 2, "{news:?}");
+    assert!(news[0].text.contains("two") && news[1].text.contains("three"));
+}

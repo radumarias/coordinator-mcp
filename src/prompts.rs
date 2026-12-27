@@ -44,7 +44,8 @@ pub fn coder(f: &Feature, t: &Task) -> String {
         "You are the only coder on this feature.".to_string()
     } else {
         format!(
-            "Other tasks in this feature: {}. Use post to settle details with their coders, and inbox to see what is new.",
+            "Other tasks in this feature: {}. Use post to settle details with their coders, and inbox to \
+             see what is new.",
             others.join(", ")
         )
     };

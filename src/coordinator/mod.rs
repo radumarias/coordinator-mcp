@@ -23,7 +23,7 @@ use crate::config::{Config, Isolation};
 use crate::git::{self, MergeError};
 use crate::model::{
     Action, Approval, Feature, FeatureState, FindingStatus, LEAD, Lead, Phase, PlanDraft, Provider, Recipient, Round,
-    State, Task, Watch,
+    State, Task, Watch, new_uid,
 };
 use crate::prompts;
 use crate::review::ReviewFolder;
@@ -83,8 +83,11 @@ pub fn token_sha(token: &str) -> String {
     format!("{:x}", Sha256::digest(token))
 }
 
-fn new_uid() -> String {
-    format!("{:06x}", rand::random::<u32>() & 0xff_ffff)
+/// The coder's feature and task, if the plan is still running.
+fn coder_task(s: &State, who: &CoderId) -> Result<(Feature, Task)> {
+    let f = s.feature(&who.feature)?;
+    ensure!(f.state == FeatureState::Running, "this plan is no longer running. Stop here");
+    Ok((f.clone(), f.task(&who.task)?.clone()))
 }
 
 fn owned<'a>(s: &'a State, lead: &str, feature: &str) -> Result<&'a Feature> {
@@ -247,7 +250,7 @@ impl Coordinator {
         let target =
             target.or(current).context("no branch is checked out. Name the one to merge into with --target")?;
         let token = new_token();
-        let lead = self
+        let (lead, busy) = self
             .store
             .update(|s| {
                 let next = format!("l{}", s.leads.len() + 1);
@@ -261,11 +264,10 @@ impl Coordinator {
                 };
                 s.leads.retain(|l| l.id != lead.id);
                 s.leads.push(lead.clone());
-                Ok(lead)
+                let busy = s.features.iter().any(|f| f.lead == lead.id && f.state == FeatureState::Running);
+                Ok((lead, busy))
             })
             .await?;
-        let busy =
-            self.store.read(|s| s.features.iter().any(|f| f.lead == lead.id && f.state == FeatureState::Running)).await;
         let agent = self
             .runner
             .start(&StartSpec {
@@ -316,18 +318,8 @@ impl Coordinator {
     pub async fn cancel_plan(&self, lead: &str, feature: &str) -> Result<String> {
         // A merge that has begun is finished first.
         let _no_merge = self.merging.lock().await;
-        let f = self.store.read(|s| owned(s, lead, feature).cloned()).await?;
-        let mut kept = vec![];
-        for t in f.tasks.iter().filter(|t| t.phase != Phase::Merged) {
-            // Stopping an agent removes its worktree, and with it whatever isn't committed.
-            if let Some(agent) = &t.worker.agent
-                && agent.path.exists()
-                && !git::is_clean(&agent.path).await.unwrap_or(false)
-            {
-                kept.push(agent.clone());
-            }
-        }
         self.change(|s| {
+            owned(s, lead, feature)?;
             let f = s.feature_mut(feature)?;
             let started = f.state == FeatureState::Running;
             ensure!(started || f.state == FeatureState::Draft, "{feature} is already finished or cancelled");
@@ -337,8 +329,7 @@ impl Coordinator {
                 t.phase = Phase::Cancelled;
             }
             for t in before.tasks.iter().filter(|t| t.phase != Phase::Merged) {
-                let coder = Seat::coder(&before, t).agent(&before, &t.worker);
-                if let Some(coder) = coder.filter(|a| !kept.contains(a)) {
+                if let Some(coder) = Seat::coder(&before, t).agent(&before, &t.worker) {
                     s.retire(lead, coder, false);
                 }
                 for slot in t.round().into_iter().flat_map(Round::pending) {
@@ -353,15 +344,10 @@ impl Coordinator {
             Ok(())
         })
         .await?;
-        let mut text = format!("{feature} is cancelled, and its agents are being stopped. Their branches stay.");
-        for a in kept {
-            text += &format!(
-                " The coder in the Termic tab {} has uncommitted work, so it was left as it is, in {}.",
-                a.name,
-                a.path.display()
-            );
-        }
-        Ok(text)
+        Ok(format!(
+            "{feature} is cancelled, and its agents are being stopped. Their branches stay. You hear about it if a \
+             coder had uncommitted work."
+        ))
     }
 
     // Decisions only the person makes.
@@ -373,15 +359,19 @@ impl Coordinator {
             .update(|s| {
                 owned(s, lead, action.feature())?;
                 s.check(&action)?;
-                s.approvals = open_questions(s).cloned().collect();
-                if let Some(a) = s.approvals.iter().find(|a| a.action == action) {
-                    return Ok(a.clone());
-                }
-                s.next_approval += 1;
                 let question = plain(&question);
-                let approval =
-                    Approval { id: s.next_approval, lead: lead.into(), action, question, nonce: new_token() };
-                s.approvals.push(approval.clone());
+                let (same, mut others): (Vec<_>, Vec<_>) = open_questions(s).cloned().partition(|a| a.action == action);
+                let approval = match same.into_iter().next() {
+                    Some(a) if a.question == question => a,
+                    // What the person should know has changed since, so an answer to the old text doesn't count.
+                    Some(a) => Approval { question, nonce: new_token(), ..a },
+                    None => {
+                        s.next_approval += 1;
+                        Approval { id: s.next_approval, lead: lead.into(), action, question, nonce: new_token() }
+                    }
+                };
+                others.push(approval.clone());
+                s.approvals = others;
                 Ok(approval)
             })
             .await
@@ -432,7 +422,8 @@ impl Coordinator {
         let (t, commit) = self.mergeable(lead, feature, task).await?;
         let target = self.store.read(|s| s.lead(lead).map(|l| l.target.clone())).await?;
         let mut question = format!(
-            "Merge {task} ({}) into {target}?\n\nCommit {commit} has all three reviews, and no blocking finding is open.",
+            "Merge {task} ({}) into {target}?\n\nCommit {commit} has all three reviews, and no blocking \
+             finding is open.",
             t.title
         );
         let minor = t.open_minor().len();
@@ -653,7 +644,13 @@ impl Coordinator {
                 ReviewFolder(running.path.clone()).clear_question();
             } else {
                 let decision = question.map_or_else(|| text.into(), |q| format!("Asked \"{q}\": {text}"));
-                s.feature_mut(feature)?.task_mut(&seat.task)?.decide(decision);
+                let t = s.feature_mut(feature)?.task_mut(&seat.task)?;
+                if answered {
+                    // By itself, an answer asks for no change.
+                    t.decisions.push(decision);
+                } else {
+                    t.decide(decision);
+                }
                 board_view::told(s, &f, &seat, text, answered);
             }
             s.tell(seat.recipient(running), prompts::answer(text));
@@ -681,21 +678,14 @@ impl Coordinator {
 
     // The coders' side.
 
-    /// The coder's task, if the plan is still running.
     async fn coder_task(&self, who: &CoderId) -> Result<(Feature, Task)> {
-        self.store
-            .read(|s| {
-                let f = s.feature(&who.feature)?;
-                ensure!(f.state == FeatureState::Running, "this plan is no longer running. Stop here");
-                Ok((f.clone(), f.task(&who.task)?.clone()))
-            })
-            .await
+        self.store.read(|s| coder_task(s, who)).await
     }
 
     pub async fn post(&self, who: &CoderId, text: &str, to: Option<&str>) -> Result<String> {
         ensure!(!text.trim().is_empty(), "the message is empty");
-        let (f, me) = self.coder_task(who).await?;
         self.change(|s| {
+            let (f, me) = coder_task(s, who)?;
             let mut others = f.tasks.iter().filter(|t| t.key != who.task && t.worker.agent.is_some());
             let to = match to {
                 Some(LEAD) => {
@@ -760,14 +750,15 @@ impl Coordinator {
                 let me = Seat::coder(&f, f.task(&who.task)?);
                 let t = s.feature_mut(&who.feature)?.task_mut(&who.task)?;
                 t.worker.watch = Watch::default();
-                if t.settle(&commit) {
+                t.worker.prompt = None;
+                if t.settle(&commit, &lead.target) {
                     board_view::settled(s, &f, &me, &commit);
                     let text =
                         format!("The coder of {} ({}) has nothing left to change. merge is next.", me.task, f.id);
                     s.tell_lead(&f.lead, prompts::notice(&text));
                     return Ok(true);
                 }
-                let round = t.open_round(&commit, &f.reviewers)?.clone();
+                let round = t.open_round(&commit, &lead.target, &f.reviewers)?.clone();
                 let f = s.feature(&who.feature)?.clone();
                 board_view::reported(s, &f, f.task(&who.task)?, &round, summary);
                 Ok(false)

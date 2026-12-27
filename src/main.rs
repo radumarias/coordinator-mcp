@@ -2,7 +2,7 @@ use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand};
@@ -77,6 +77,7 @@ async fn serve(home: PathBuf, config: Config) -> Result<()> {
     let store = Store::open(&home)?;
     let board = Board::new(&config.board.url, None);
     let mut told_to_stop = StopSignals::listen()?;
+    let _ = std::fs::remove_file(home.join("board.log"));
     let board_process = if config.board.start {
         tokio::select! {
             started = start_board(&board, &home) => started?,
@@ -102,7 +103,11 @@ async fn serve(home: PathBuf, config: Config) -> Result<()> {
         () = keep_board(board_process, &board, &home) => Ok(()),
         () = told_to_stop.next() => Ok(()),
     };
-    coordinator.finish().await;
+    tokio::select! {
+        () = coordinator.finish() => {}
+        // Told twice: a merge may hang, for example on a passphrase.
+        () = told_to_stop.next() => {}
+    }
     result
 }
 
@@ -148,7 +153,8 @@ async fn start_board(board: &Board, home: &Path) -> Result<Option<BoardProcess>>
     let url = reqwest::Url::parse(board.url())?;
     let port = url.port().context("board.url needs a port")?.to_string();
     tracing::info!("starting {BOARD_PACKAGE} on port {port}");
-    let log = std::fs::File::create(home.join("board.log"))?;
+    // What an earlier one said before it stopped is worth keeping.
+    let log = std::fs::File::options().create(true).append(true).open(home.join("board.log"))?;
     let child = Command::new("npx")
         .args(["-y", BOARD_PACKAGE, "serve", "--port", &port, "--no-open", "--dir"])
         .arg(home.join("board"))
@@ -176,11 +182,17 @@ async fn start_board(board: &Board, home: &Path) -> Result<Option<BoardProcess>>
 
 /// Starts Board again whenever the one this program started stops. Never returns.
 async fn keep_board(mut process: Option<BoardProcess>, board: &Board, home: &Path) {
+    let mut pause = 1;
     while let Some(running) = &mut process {
+        let began = Instant::now();
         let status = running.0.wait().await;
         tracing::warn!("Board stopped ({status:?}). Starting it again");
+        if began.elapsed() > Duration::from_secs(60) {
+            pause = 1;
+        }
         process = loop {
-            tokio::time::sleep(Duration::from_secs(1)).await;
+            tokio::time::sleep(Duration::from_secs(pause)).await;
+            pause = (pause * 2).min(60);
             match start_board(board, home).await {
                 Ok(started) => break started,
                 Err(e) => tracing::error!("{e:#}"),

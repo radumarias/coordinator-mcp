@@ -15,7 +15,7 @@ use rmcp::{ClientHandler, ClientLifecycleMode, ClientServiceExt, ErrorData};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-use crate::support::{Board, commit, eventually, fake_termic, free_port, git, repo};
+use crate::support::{Board, commit, eventually, fake_termic, free_port, git, repo, signal};
 
 /// How the person at the lead's chat answers when the program asks.
 #[derive(Clone, Copy, PartialEq)]
@@ -163,6 +163,22 @@ impl World {
         let log = std::fs::File::options().create(true).append(true).open(self.dir.path().join("coord.log")).unwrap();
         self.daemon = Some(self.command().arg("serve").stdout(Stdio::null()).stderr(log).spawn().unwrap());
         eventually("the coordinator", async || token.exists().then_some(())).await;
+    }
+
+    /// Sends the coordinator a signal, such as `-TERM`.
+    pub fn signal(&self, name: &str) {
+        assert!(signal(name, &self.daemon.as_ref().unwrap().id().to_string()));
+    }
+
+    pub fn has_ended(&mut self) -> bool {
+        self.daemon.as_mut().unwrap().try_wait().unwrap().is_some()
+    }
+
+    /// The questions that wait for the person, as the terminal shows them.
+    pub async fn questions(&self) -> String {
+        let admin = std::fs::read_to_string(self.home().join("admin.token")).unwrap();
+        let url = format!("http://127.0.0.1:{}/admin/approvals", self.port);
+        reqwest::Client::new().get(url).bearer_auth(admin.trim()).send().await.unwrap().text().await.unwrap()
     }
 
     pub fn kill_daemon(&mut self) {
@@ -365,6 +381,13 @@ impl Agent {
     /// The person closes its tab, and keeps the task.
     pub fn closes(&self) {
         std::fs::write(self.file("state"), "inactive").unwrap();
+    }
+    /// Its program ends, and its tab stays open.
+    pub fn exits(&self) {
+        std::fs::write(self.file("state"), "exited").unwrap();
+    }
+    pub fn is_stopped(&self) -> bool {
+        std::fs::read_to_string(self.file("state")).unwrap() == "inactive"
     }
     /// The person gives its tab another name.
     pub fn is_renamed(&self, name: &str) {

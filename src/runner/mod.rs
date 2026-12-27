@@ -56,7 +56,7 @@ pub enum WaitOutcome {
 #[derive(Debug, Clone)]
 pub struct Found {
     pub agent: AgentRef,
-    /// Whether its tab is open. A message opens a closed one again.
+    /// Whether its program runs. It doesn't when its tab was closed or the program ended.
     pub open: bool,
 }
 
@@ -67,12 +67,14 @@ pub trait AgentRunner: Send + Sync {
     /// change its name.
     async fn find(&self, agent: &str) -> Result<Option<Found>>;
     /// Types a message to the agent once it has finished its current step. `reopen` brings back one
-    /// whose tab was closed.
+    /// whose program doesn't run.
     async fn send(&self, agent: &str, text: &str, reopen: bool) -> Result<()>;
     async fn wait(&self, agent: &str, limit: Duration) -> Result<WaitOutcome>;
-    /// Stops the agent and removes its worktree and token. Its branch stays. One that is already
-    /// archived is fine.
-    async fn stop(&self, agent: &AgentRef) -> Result<()>;
+    /// Ends the agent's program and takes its token away. Its files stay. Returns the agent as it is
+    /// known now, or nothing when it was never started or is archived.
+    async fn stop(&self, agent: &AgentRef) -> Result<Option<AgentRef>>;
+    /// Removes a stopped agent and its worktree. Its branch stays.
+    async fn remove(&self, agent: &AgentRef) -> Result<()>;
     /// Whether this agent runs in the sandbox, where there is one.
     async fn is_sandboxed(&self, agent: &AgentRef) -> Result<bool>;
     /// Whether `sandboxed` keeps agents out of each other's folders on this machine.

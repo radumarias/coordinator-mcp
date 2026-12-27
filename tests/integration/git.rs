@@ -181,7 +181,11 @@ async fn the_main_checkout_is_found_from_everywhere() {
     std::fs::create_dir(repo.join("src")).unwrap();
     assert_eq!(git::checkout(&repo.join("src")).await.unwrap(), (repo.clone(), Some("main".to_string())));
     git(&repo, &["switch", "-q", "--detach"]);
-    assert_eq!(git::checkout(&repo).await.unwrap(), (repo, None));
+    assert_eq!(git::checkout(&repo).await.unwrap(), (repo.clone(), None));
+
+    git(&repo, &["switch", "-q", "main"]);
+    git(&repo, &["tag", "main"]);
+    assert_eq!(git::checkout(&repo).await.unwrap().1.unwrap(), "main", "a tag has the same name");
 
     let other = dir.path().join("other");
     let apart = dir.path().join("apart");

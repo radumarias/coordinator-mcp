@@ -201,9 +201,15 @@ impl Board {
     }
 
     pub async fn thread(&self, id: &str) -> Result<Vec<Message>> {
+        self.thread_from(id, None).await
+    }
+
+    /// A thread's messages, from this one on. Without it among the last 500, all of those.
+    async fn thread_from(&self, id: &str, first: Option<&str>) -> Result<Vec<Message>> {
         let v = self.get(&format!("/messages/{id}?limit=500"), None).await?;
-        let replies = v["replies"].as_array().into_iter().flatten();
-        Ok(std::iter::once(&v["message"]).chain(replies).filter(|m| m["deleted"] != true).map(message).collect())
+        let all: Vec<_> = std::iter::once(&v["message"]).chain(v["replies"].as_array().into_iter().flatten()).collect();
+        let start = first.and_then(|first| all.iter().position(|m| string(&m["id"]) == first)).unwrap_or(0);
+        Ok(all[start..].iter().filter(|m| m["deleted"] != true).map(|m| message(m)).collect())
     }
 
     /// What is new for `who` since they last looked.
@@ -213,7 +219,7 @@ impl Board {
         for item in page["items"].as_array().into_iter().flatten() {
             let id = string(&item["thread"]);
             if let Some(from) = item["unreadFrom"].as_str() {
-                news.extend(self.thread(&id).await?.into_iter().skip_while(|m| m.id != from).filter(|m| m.from != who));
+                news.extend(self.thread_from(&id, Some(from)).await?.into_iter().filter(|m| m.from != who));
             }
             if let Some(what) = item["unreadTask"].as_str() {
                 let mut m = message(&item["first"]);

@@ -42,7 +42,7 @@ fn block(commit: &str, title: &str) -> ReviewDoc {
 /// A task whose first round is complete, with one blocking and one minor finding.
 fn reviewed_with_a_blocker() -> Task {
     let mut t = coding();
-    t.open_round(C1, &ALL).unwrap();
+    t.open_round(C1, "main", &ALL).unwrap();
     t.submit_review(Provider::Codex, block(C1, "race")).unwrap();
     t.submit_review(Provider::Claude, approve(C1, &[])).unwrap();
     t.submit_review(Provider::Antigravity, approve(C1, &[])).unwrap();
@@ -52,7 +52,7 @@ fn reviewed_with_a_blocker() -> Task {
 #[test]
 fn reviews_stay_sealed_until_the_third_is_in() {
     let mut t = coding();
-    t.open_round(C1, &ALL).unwrap();
+    t.open_round(C1, "main", &ALL).unwrap();
     assert_eq!(t.phase, Phase::Reviewing);
     assert_eq!(t.submit_review(Provider::Codex, block(C1, "race")).unwrap(), RoundProgress::Waiting(2));
     assert_eq!(t.submit_review(Provider::Claude, approve(C1, &[])).unwrap(), RoundProgress::Waiting(1));
@@ -79,7 +79,7 @@ fn unsealed_reviews_carry_no_provider_names() {
 #[test]
 fn only_an_assigned_reviewer_submits_and_only_once() {
     let mut t = coding();
-    t.open_round(C1, &ALL).unwrap();
+    t.open_round(C1, "main", &ALL).unwrap();
     t.submit_review(Provider::Codex, approve(C1, &[])).unwrap();
     assert!(t.submit_review(Provider::Codex, approve(C1, &[])).is_err());
     assert!(t.submit_review(Provider::Claude, approve(C2, &[])).is_err(), "a review of another commit");
@@ -88,12 +88,12 @@ fn only_an_assigned_reviewer_submits_and_only_once() {
 #[test]
 fn a_round_opens_only_while_coding_and_only_on_a_new_commit() {
     let mut t = coding();
-    t.open_round(C1, &ALL).unwrap();
-    assert!(t.open_round(C2, &ALL).is_err());
+    t.open_round(C1, "main", &ALL).unwrap();
+    assert!(t.open_round(C2, "main", &ALL).is_err());
     let mut t = reviewed_with_a_blocker();
     t.request_changes(&[], None).unwrap();
-    assert!(t.open_round(C1, &ALL).unwrap_err().to_string().contains("new commit"));
-    t.open_round(C2, &ALL).unwrap();
+    assert!(t.open_round(C1, "main", &ALL).unwrap_err().to_string().contains("new commit"));
+    t.open_round(C2, "main", &ALL).unwrap();
     assert_eq!(t.rounds.len(), 2);
 }
 
@@ -101,7 +101,7 @@ fn a_round_opens_only_while_coding_and_only_on_a_new_commit() {
 fn merging_needs_a_complete_round_the_same_commit_and_no_open_blocker() {
     let mut t = coding();
     assert!(t.merge_gate(C1, true).is_err());
-    t.open_round(C1, &ALL).unwrap();
+    t.open_round(C1, "main", &ALL).unwrap();
     t.submit_review(Provider::Claude, approve(C1, &[])).unwrap();
     t.submit_review(Provider::Codex, approve(C1, &[])).unwrap();
     assert!(t.merge_gate(C1, true).unwrap_err().to_string().contains("1 of 3"));
@@ -131,7 +131,7 @@ fn a_finding_closes_only_when_all_three_say_it_is_fixed() {
     let sent = t.request_changes(&[], None).unwrap();
     assert_eq!(sent.len(), 1, "only the blocking finding goes back by default");
     assert_eq!(t.phase, Phase::Coding);
-    t.open_round(C2, &ALL).unwrap();
+    t.open_round(C2, "main", &ALL).unwrap();
     assert_eq!(t.previous_ids(), std::slice::from_ref(&id));
     t.submit_review(Provider::Claude, approve(C2, &[&id])).unwrap();
     t.submit_review(Provider::Codex, approve(C2, &[&id])).unwrap();
@@ -148,7 +148,7 @@ fn a_finding_closes_only_when_all_three_say_it_is_fixed() {
 
     let mut t = reviewed_with_a_blocker();
     t.request_changes(&[], None).unwrap();
-    t.open_round(C2, &ALL).unwrap();
+    t.open_round(C2, "main", &ALL).unwrap();
     for p in ALL {
         t.submit_review(p, approve(C2, &[&id])).unwrap();
     }
@@ -161,7 +161,7 @@ fn a_finding_closes_only_when_all_three_say_it_is_fixed() {
 #[test]
 fn changes_need_a_complete_round_and_something_to_change() {
     let mut t = coding();
-    t.open_round(C1, &ALL).unwrap();
+    t.open_round(C1, "main", &ALL).unwrap();
     assert!(t.request_changes(&[], Some("please")).is_err());
     for p in ALL {
         t.submit_review(p, approve(C1, &[])).unwrap();
@@ -178,7 +178,7 @@ fn changes_need_a_complete_round_and_something_to_change() {
 #[test]
 fn a_minor_finding_that_was_sent_back_is_not_listed_as_ignored() {
     let mut t = coding();
-    t.open_round(C1, &ALL).unwrap();
+    t.open_round(C1, "main", &ALL).unwrap();
     let mut r = approve(C1, &[]);
     r.findings.push(ReviewFinding {
         severity: Severity::Minor,
@@ -200,11 +200,11 @@ fn a_minor_finding_that_was_sent_back_is_not_listed_as_ignored() {
 fn nothing_left_to_change_brings_the_reviewed_commit_back() {
     let mut t = reviewed_with_a_blocker();
     t.request_changes(&[], None).unwrap();
-    assert!(!t.settle(C1), "a blocker is open");
+    assert!(!t.settle(C1, "main"), "a blocker is open");
     let id = t.previous_ids()[0].clone();
     t.waive(&id, "intended").unwrap();
-    assert!(!t.settle(C2), "that commit has no reviews");
-    assert!(t.settle(C1));
+    assert!(!t.settle(C2, "main"), "that commit has no reviews");
+    assert!(t.settle(C1, "main"));
     assert_eq!(t.merge_gate(C1, true).unwrap(), C1);
 }
 
@@ -220,15 +220,41 @@ fn what_the_lead_asked_for_on_top_needs_a_new_commit() {
     told_later.decide("also rename it".into());
     for mut t in [t, with_a_note, told_later] {
         t.waive(&blocker, "intended").unwrap();
-        assert!(!t.settle(C1), "more than the blocker went back");
-        assert!(t.open_round(C1, &ALL).unwrap_err().to_string().contains("new commit"));
-        t.open_round(C2, &ALL).unwrap();
+        assert!(!t.settle(C1, "main"), "more than the blocker went back");
+        assert!(t.open_round(C1, "main", &ALL).unwrap_err().to_string().contains("new commit"));
+        t.open_round(C2, "main", &ALL).unwrap();
         for p in ALL {
             t.submit_review(p, block(C2, "race")).unwrap();
         }
         let ids = t.previous_ids();
         t.request_changes(&[], None).unwrap();
         ids.iter().for_each(|id| t.waive(id, "intended").unwrap());
-        assert!(t.settle(C2), "only blockers went back this time");
+        assert!(t.settle(C2, "main"), "only blockers went back this time");
     }
+}
+
+#[test]
+fn another_target_needs_another_round_of_the_same_commit() {
+    let mut t = coding();
+    t.open_round(C1, "main", &ALL).unwrap();
+    for p in ALL {
+        t.submit_review(p, approve(C1, &[])).unwrap();
+    }
+    t.reviewed_for("main").unwrap();
+    let err = t.reviewed_for("release").unwrap_err().to_string();
+    assert!(err.contains("main") && err.contains("release"), "{err}");
+    t.request_changes(&[], Some("for release")).unwrap();
+    assert!(!t.settle(C1, "release"));
+    t.open_round(C1, "release", &ALL).unwrap();
+    assert_eq!(t.rounds.len(), 2);
+}
+
+#[test]
+fn a_reviewer_cannot_tell_where_the_others_are() {
+    let mut t = coding();
+    let round = t.open_round(C1, "main", &ALL).unwrap();
+    let mut suffixes: Vec<_> = round.reviews.iter().map(|r| r.worker.suffix.clone()).collect();
+    suffixes.sort();
+    suffixes.dedup();
+    assert!(suffixes.len() == 3 && suffixes.iter().all(|s| s.len() > 6), "{suffixes:?}");
 }

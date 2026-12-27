@@ -21,6 +21,7 @@ const save = (task) => {
   writeFileSync(`${file}.new`, JSON.stringify(task, null, 2));
   renameSync(`${file}.new`, file);
 };
+const isOff = (name) => ["inactive", "exited"].includes(name);
 const state = (id, value) => writeFileSync(join(root, `${id}.state`), value);
 const find = (sel) => tasks().find((t) => !t.archived && (t.id === sel || t.name === sel)) ?? fail(1, `no task "${sel}"`);
 const workState = (t) => readFileSync(join(root, `${t.id}.state`), "utf8").trim();
@@ -60,11 +61,12 @@ if (verb === "new") {
   }
   const task = { id, name, agent: flags["--agent"], path, branch, main: !!flags["--main"], repo: process.cwd(), sandbox: flags["--sandbox"] ?? "off", yolo: !!flags["--yolo"], args: agentArgs, prompt: text };
   save(task);
-  state(id, "working");
+  // A window that reloads loses a prompt that is still being typed.
+  state(id, existsSync(join(root, "prompts-get-lost")) ? "done" : "working");
   console.log(JSON.stringify({ task: summary(task) }));
 } else if (verb === "send") {
   const t = find(words[0]);
-  if (workState(t) === "inactive" && !flags["--resume"]) fail(1, "no agent is running");
+  if (isOff(workState(t)) && !flags["--resume"]) fail(1, "no agent is running");
   appendFileSync(join(root, `${t.id}.inbox`), JSON.stringify(text) + "\n");
   state(t.id, "working");
   console.log(JSON.stringify({ task_id: t.id }));
@@ -75,7 +77,7 @@ if (verb === "new") {
   for (;;) {
     if (JSON.parse(readFileSync(join(root, `${t.id}.task.json`), "utf8")).archived) fail(1, "the task is gone");
     const now = readFileSync(join(root, `${t.id}.state`), "utf8").trim();
-    const code = { done: 0, needs_input: 3, unknown: 1 }[now];
+    const code = { done: 0, exited: 0, needs_input: 3, unknown: 1 }[now];
     if (code === 1) fail(1, "work-done detection is off for this agent");
     if (code !== undefined) { console.log(JSON.stringify({ task_id: t.id, outcome: now })); process.exit(code); }
     if (Date.now() > until) { console.log(JSON.stringify({ task_id: t.id, outcome: "timeout" })); process.exit(7); }
@@ -86,13 +88,23 @@ if (verb === "new") {
 } else if (verb === "status") {
   const t = find(words[0]);
   const docker = existsSync(join(root, "docker-by-default")) && t.branch === "HEAD";
-  console.log(JSON.stringify({ task: { ...summary(t), work_state: workState(t), sandbox: docker ? "off" : t.sandbox } }));
+  const now = workState(t);
+  // A program that ended leaves its tab open.
+  const tabs = now === "inactive" ? [] : [{ id: "tab1", index: 1, kind: "agent", live: now !== "exited" }];
+  console.log(JSON.stringify({ task: { ...summary(t), work_state: now, sandbox: docker ? "off" : t.sandbox, tabs } }));
+} else if (verb === "stop") {
+  const t = find(words[0]);
+  state(t.id, "inactive");
+  console.log(JSON.stringify({ task_id: t.id, name: t.name, project: "p", stopped_agents: 1 }));
 } else if (verb === "list") {
   const live = tasks().filter((t) => !t.archived);
   console.log(JSON.stringify({ tasks: live.map((t) => ({ ...summary(t), work_state: workState(t) })) }));
 } else if (verb === "archive") {
   if (!flags["--yes"]) fail(1, "needs --yes");
   const t = find(words[0]);
+  const script = join(root, "archive-script");
+  // As in Termic: outside the sandbox, in the task's folder, and it may fail.
+  if (existsSync(script)) try { execFileSync("sh", ["-c", readFileSync(script, "utf8")], { cwd: t.path }); } catch {}
   if (!t.main) {
     rmSync(t.path, { recursive: true, force: true });
     git(t.repo, "worktree", "prune");

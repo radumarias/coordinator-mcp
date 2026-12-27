@@ -19,6 +19,11 @@ pub fn free_port() -> u16 {
     TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
 }
 
+pub fn signal(name: &str, pid: &str) -> bool {
+    let mut kill = Command::new("kill");
+    kill.args([name, pid]).stderr(Stdio::null()).status().unwrap().success()
+}
+
 /// Runs git in `dir` and returns what it printed. Panics when it fails.
 pub fn git(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git").current_dir(dir).args(args).output().unwrap();

@@ -69,11 +69,23 @@ pub struct Worker {
     pub agent: Option<AgentRef>,
     /// What it asked, until the lead answers.
     pub question: Option<String>,
+    /// What it was started with, until it has been seen at work. Termic can lose it.
+    pub prompt: Option<String>,
     pub watch: Watch,
     /// How often another one had to take over.
     pub replaced: u32,
-    /// Ends the name of one that took over, so that its folder can't be guessed.
+    /// Ends a reviewer's name, so that no other reviewer can guess its folder.
     pub suffix: String,
+}
+
+impl Worker {
+    pub fn reviewer() -> Worker {
+        Worker { suffix: format!("-{}", new_uid()), ..Worker::default() }
+    }
+}
+
+pub fn new_uid() -> String {
+    format!("{:06x}", rand::random::<u32>() & 0xff_ffff)
 }
 
 /// How a worker is doing. Reset whenever somebody writes to it.
@@ -177,6 +189,8 @@ pub struct Task {
 pub struct Round {
     pub number: u32,
     pub commit: String,
+    /// The branch it was compared with.
+    pub target: String,
     /// In random order, which is also the order of the aliases, so an alias gives nobody away.
     pub reviews: Vec<ReviewSlot>,
 }
@@ -272,7 +286,8 @@ impl Feature {
         for (i, t) in draft.tasks.iter().enumerate() {
             ensure!(
                 valid_key(&t.key),
-                "{:?} isn't a usable task key: start with a lowercase letter, then letters, digits or dashes, 40 at most",
+                "{:?} isn't a usable task key: start with a lowercase letter, then letters, digits or \
+                 dashes, 40 at most",
                 t.key
             );
             ensure!(t.key != LEAD, "a task can't be called {LEAD}, because messages to {LEAD} go to the lead agent");
@@ -386,23 +401,27 @@ impl Task {
         self.open_blockers().into_iter().map(|f| f.id.clone()).collect()
     }
 
-    /// Starts the reviews of `commit`.
-    pub fn open_round(&mut self, commit: &str, reviewers: &[Provider]) -> Result<&Round> {
+    /// Starts the reviews of `commit`, compared with the branch `target`.
+    pub fn open_round(&mut self, commit: &str, target: &str, reviewers: &[Provider]) -> Result<&Round> {
         match self.phase {
             Phase::Coding => {}
             Phase::Reviewing | Phase::Reviewed => bail!("task {} is already with the reviewers", self.key),
             _ => bail!("task {} isn't being worked on", self.key),
         }
-        ensure!(self.round().is_none_or(|r| r.commit != commit), "there is no new commit since the last reviews");
+        ensure!(
+            !self.round().is_some_and(|r| r.is_of(commit, target)),
+            "there is no new commit since the last reviews"
+        );
         let mut order = reviewers.to_vec();
         order.shuffle(&mut rand::rng());
         self.phase = Phase::Reviewing;
         self.rounds.push(Round {
             number: self.rounds.len() as u32 + 1,
             commit: commit.into(),
+            target: target.into(),
             reviews: order
                 .into_iter()
-                .map(|provider| ReviewSlot { provider, worker: Worker::default(), review: None })
+                .map(|provider| ReviewSlot { provider, worker: Worker::reviewer(), review: None })
                 .collect(),
         });
         Ok(self.rounds.last().expect("just pushed"))
@@ -482,11 +501,25 @@ impl Task {
         if !open.is_empty() {
             let list: Vec<_> = open.iter().map(|f| format!("{} ({})", f.id, f.title)).collect();
             bail!(
-                "blocking findings are still open: {}. Send them back with request_changes, or ask the person to waive them",
+                "blocking findings are still open: {}. Send them back with request_changes, or ask the \
+                 person to waive them",
                 list.join(", ")
             );
         }
         Ok(round.commit.clone())
+    }
+
+    /// Refuses when the reviewers compared the work with another branch, because they haven't seen
+    /// everything a merge would bring into this one.
+    pub fn reviewed_for(&self, target: &str) -> Result<()> {
+        let round = self.complete_round()?;
+        ensure!(
+            round.target == target,
+            "the reviewers compared it with {}, and work is merged into {target} now. Call request_changes with a note \
+             asking the coder to report again, and it gets three new reviews",
+            round.target
+        );
+        Ok(())
     }
 
     /// Goes back to coding and returns the findings to send: every open blocker, and `also`.
@@ -521,8 +554,8 @@ impl Task {
 
     /// Goes back to the reviews of `head` when the coder has nothing left to change: only blocking
     /// findings were sent back, and all were accepted since. Returns whether that was so.
-    pub fn settle(&mut self, head: &str) -> bool {
-        let reviewed = self.round().is_some_and(|r| r.commit == head);
+    pub fn settle(&mut self, head: &str, target: &str) -> bool {
+        let reviewed = self.round().is_some_and(|r| r.is_of(head, target));
         let settled = reviewed && self.is_settled();
         if settled {
             self.phase = Phase::Reviewed;
@@ -562,6 +595,10 @@ impl Task {
 }
 
 impl Round {
+    fn is_of(&self, commit: &str, target: &str) -> bool {
+        self.commit == commit && self.target == target
+    }
+
     /// The reviewers whose review isn't in.
     pub fn pending(&self) -> impl Iterator<Item = &ReviewSlot> {
         self.reviews.iter().filter(|s| s.review.is_none())
@@ -776,7 +813,11 @@ impl State {
         ensure!(f.state == FeatureState::Running, "{} isn't running", f.id);
         match action {
             Action::Start { .. } => Ok(()),
-            Action::Merge { task, commit, .. } => f.task(task)?.merge_gate(commit, true).map(drop),
+            Action::Merge { task, commit, target, .. } => {
+                let t = f.task(task)?;
+                t.merge_gate(commit, true)?;
+                t.reviewed_for(target)
+            }
             Action::Waive { task, finding, reason, .. } => f.task(task)?.clone().waive(finding, reason),
         }
     }

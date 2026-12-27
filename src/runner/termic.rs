@@ -92,6 +92,11 @@ impl TermicRunner {
         })
     }
 
+    async fn status(&self, agent: &str) -> Result<Value> {
+        let mut answer = self.check(None, &strings(&["status", agent, "--json"]), None).await?;
+        Ok(answer["task"].take())
+    }
+
     /// Termic's id for the project in this folder.
     async fn project(&self, repo: &Path) -> Result<String> {
         let answer = self.check(None, &strings(&["project", "list", "--json"]), None).await?;
@@ -200,7 +205,13 @@ impl AgentRunner for TermicRunner {
         let tasks = answer["tasks"].as_array().context("termic list left out the tasks")?;
         let found = ["id", "name"].iter().find_map(|field| tasks.iter().find(|t| t[field] == agent));
         let Some(task) = found else { return Ok(None) };
-        Ok(Some(Found { agent: agent_ref(task)?, open: task["work_state"] != "inactive" }))
+        let agent = agent_ref(task)?;
+        let mut open = task["work_state"] != "inactive";
+        // A program that ended leaves its tab open. Without the tabs, Termic doesn't know yet.
+        if open && let Some(tabs) = self.status(&agent.id).await?["tabs"].as_array() {
+            open = tabs.iter().any(|t| t["kind"] == "agent" && t["live"] == true);
+        }
+        Ok(Some(Found { agent, open }))
     }
 
     async fn send(&self, agent: &str, text: &str, reopen: bool) -> Result<()> {
@@ -230,19 +241,20 @@ impl AgentRunner for TermicRunner {
         }
     }
 
-    async fn stop(&self, agent: &AgentRef) -> Result<()> {
+    async fn stop(&self, agent: &AgentRef) -> Result<Option<AgentRef>> {
         // First, because an agent without its token can do nothing more here.
         let _ = std::fs::remove_file(token_file(&self.tokens, &agent.name));
-        let Some(found) = self.find(&agent.id).await? else { return Ok(()) };
-        self.check(None, &strings(&["archive", &found.agent.id, "--yes", "--json"]), None).await.map(drop)
+        let Some(found) = self.find(&agent.id).await? else { return Ok(None) };
+        self.check(None, &strings(&["stop", &found.agent.id, "--json"]), None).await?;
+        Ok(Some(found.agent))
+    }
+
+    async fn remove(&self, agent: &AgentRef) -> Result<()> {
+        self.check(None, &strings(&["archive", &agent.id, "--yes", "--json"]), None).await.map(drop)
     }
 
     async fn is_sandboxed(&self, agent: &AgentRef) -> Result<bool> {
-        if !self.isolates() {
-            return Ok(true);
-        }
-        let answer = self.check(None, &strings(&["status", &agent.id, "--json"]), None).await?;
-        Ok(answer["task"]["sandbox"] == "enforce")
+        Ok(!self.isolates() || self.status(&agent.id).await?["sandbox"] == "enforce")
     }
 
     fn isolates(&self) -> bool {

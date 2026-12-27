@@ -24,7 +24,7 @@ fn the_reviewer_sees_the_commit_and_the_file_format_but_no_other_provider() {
     let f = feature();
     let mut t = f.tasks[0].clone();
     t.phase = coordinator_mcp::model::Phase::Coding;
-    t.open_round(C1, &f.reviewers).unwrap();
+    t.open_round(C1, "main", &f.reviewers).unwrap();
     let p = prompts::reviewer(&f, &t, BASE);
     for needle in [C1, BASE, "REVIEW.json", "QUESTION.md", "blocking", "Do it."] {
         assert!(p.contains(needle), "missing {needle:?}");
