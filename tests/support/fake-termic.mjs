@@ -65,9 +65,10 @@ if (verb === "new") {
     git(process.cwd(), "worktree", "add", "-q", path, branch);
   }
   const task = { id, name, agent: flags["--agent"], path, branch, main: !!flags["--main"], repo: process.cwd(), sandbox: flags["--sandbox"] ?? "off", yolo: !!flags["--yolo"], args: agentArgs, prompt: text };
-  save(task);
-  // A window that reloads loses a prompt that is still being typed.
+  // A window that reloads loses a prompt that is still being typed. The state comes before the task
+  // is there to see, so that a test that then stops the agent has the last word.
   state(id, existsSync(join(root, "prompts-get-lost")) ? "done" : "working");
+  save(task);
   console.log(JSON.stringify({ task: summary(task) }));
 } else if (verb === "send") {
   const t = find(words[0]);
