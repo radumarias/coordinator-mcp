@@ -59,7 +59,7 @@ impl Board {
         assert!(cli.exists(), "run `npm ci --prefix tests/board` first");
         let port = free_port();
         let config_home = dir.join("xdg");
-        let child = Command::new("node")
+        let mut child = Command::new("node")
             .arg(cli)
             .args(["serve", "--no-open", "--no-inspect", "--port", &port.to_string(), "--dir"])
             .arg(dir.join("board"))
@@ -68,15 +68,18 @@ impl Board {
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
-        let board = Board { child, url: format!("http://127.0.0.1:{port}/api/board"), config_home };
         let start = Instant::now();
         // It answers a moment before it has saved the token that lets us in.
-        let saved = board.config_home.join("board/local");
-        while !std::fs::read_dir(&saved).is_ok_and(|mut d| d.next().is_some()) {
+        let saved = config_home.join("board/local");
+        let has_token = |f: std::io::Result<std::fs::DirEntry>| {
+            f.is_ok_and(|f| std::fs::read_to_string(f.path()).is_ok_and(|text| text.trim_end().ends_with('}')))
+        };
+        while !std::fs::read_dir(&saved).is_ok_and(|mut d| d.any(has_token)) {
             assert!(start.elapsed() < Duration::from_secs(30), "Board did not start");
+            assert!(child.try_wait().unwrap().is_none(), "Board stopped: was its port taken?");
             std::thread::sleep(Duration::from_millis(50));
         }
-        board
+        Board { child, url: format!("http://127.0.0.1:{port}/api/board"), config_home }
     }
 }
 
