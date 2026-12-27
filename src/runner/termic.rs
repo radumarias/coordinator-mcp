@@ -16,6 +16,7 @@ use crate::model::{AgentRef, Provider};
 use crate::store::{create_private_dir, write_private};
 
 /// Termic's documented exit codes.
+const REFUSED: i32 = 1;
 const NEEDS_INPUT: i32 = 3;
 const NOT_RUNNING: i32 = 4;
 const TIMED_OUT: i32 = 7;
@@ -25,6 +26,8 @@ const COMMAND_LIMIT: Duration = Duration::from_secs(300);
 
 pub struct TermicRunner {
     command: PathBuf,
+    /// A private folder for the files that carry tokens to agents.
+    tokens: PathBuf,
     env: Vec<(OsString, OsString)>,
 }
 
@@ -45,8 +48,8 @@ impl Answer {
 }
 
 impl TermicRunner {
-    pub fn new(command: impl Into<PathBuf>) -> TermicRunner {
-        TermicRunner { command: command.into(), env: vec![] }
+    pub fn new(command: impl Into<PathBuf>, tokens: impl Into<PathBuf>) -> TermicRunner {
+        TermicRunner { command: command.into(), tokens: tokens.into(), env: vec![] }
     }
 
     pub fn with_env(mut self, key: impl AsRef<OsStr>, value: impl AsRef<OsStr>) -> TermicRunner {
@@ -102,9 +105,8 @@ fn strings(args: &[&str]) -> Vec<String> {
 
 /// `termic new` for this agent. The prompt goes in on standard input and the token in a file, so
 /// neither shows in the process list.
-pub fn new_args(spec: &StartSpec) -> Vec<String> {
-    let mut args =
-        strings(&["new", &spec.name, "--agent", spec.provider.termic_agent(), "--json", "--no-group", "-p", "-"]);
+pub fn new_args(spec: &StartSpec, tokens: &Path) -> Vec<String> {
+    let mut args = strings(&["new", &spec.name, "--agent", agent_id(spec.provider), "--json", "--no-group", "-p", "-"]);
     match &spec.place {
         Place::NewWorktree { base } => args.extend(strings(&["--worktree", "--base", base])),
         Place::Existing { path } => args.extend(["--from".into(), path.to_string_lossy().into()]),
@@ -117,7 +119,7 @@ pub fn new_args(spec: &StartSpec) -> Vec<String> {
         args.push("--yolo".into());
     }
     if let Some(mcp) = &spec.mcp {
-        let file = mcp_file(mcp, &spec.name);
+        let file = token_file(tokens, &spec.name);
         match spec.provider {
             Provider::Codex => {
                 let url = toml::Value::String(mcp.url.clone());
@@ -132,8 +134,16 @@ pub fn new_args(spec: &StartSpec) -> Vec<String> {
     args
 }
 
-fn mcp_file(mcp: &McpAccess, name: &str) -> PathBuf {
-    mcp.dir.join(format!("{name}.json"))
+/// What Termic calls this provider's agent.
+fn agent_id(provider: Provider) -> &'static str {
+    match provider {
+        Provider::Antigravity => "agy",
+        other => other.slug(),
+    }
+}
+
+fn token_file(tokens: &Path, name: &str) -> PathBuf {
+    tokens.join(format!("{name}.json"))
 }
 
 fn shell_quote(text: &str) -> String {
@@ -141,14 +151,14 @@ fn shell_quote(text: &str) -> String {
 }
 
 /// Codex reads only the headers from the file. Claude Code reads the whole server from it.
-fn write_mcp_file(mcp: &McpAccess, spec: &StartSpec) -> Result<()> {
+fn write_token_file(tokens: &Path, mcp: &McpAccess, spec: &StartSpec) -> Result<()> {
     let headers = json!({"Authorization": format!("Bearer {}", mcp.token)});
     let content = match spec.provider {
         Provider::Codex => headers,
         _ => json!({"mcpServers": {"coordinator": {"type": "http", "url": mcp.url, "headers": headers}}}),
     };
-    create_private_dir(&mcp.dir)?;
-    write_private(&mcp_file(mcp, &spec.name), content.to_string().as_bytes())
+    create_private_dir(tokens)?;
+    write_private(&token_file(tokens, &spec.name), content.to_string().as_bytes())
 }
 
 fn agent_ref(answer: &Value) -> Result<AgentRef> {
@@ -163,31 +173,34 @@ fn agent_ref(answer: &Value) -> Result<AgentRef> {
 impl AgentRunner for TermicRunner {
     async fn start(&self, spec: &StartSpec) -> Result<AgentRef> {
         if let Some(mcp) = &spec.mcp {
-            write_mcp_file(mcp, spec)?;
+            write_token_file(&self.tokens, mcp, spec)?;
         }
-        agent_ref(&self.check(Some(&spec.repo), &new_args(spec), Some(&spec.prompt)).await?)
+        agent_ref(&self.check(Some(&spec.repo), &new_args(spec, &self.tokens), Some(&spec.prompt)).await?)
     }
 
     async fn find(&self, name: &str, repo: &Path) -> Result<Option<AgentRef>> {
         let a = self.run(Some(repo), &strings(&["status", name, "--json"]), None, COMMAND_LIMIT).await?;
         match a.code {
             0 => agent_ref(&serde_json::from_str(&a.stdout)?).map(Some),
-            1 => Ok(None),
+            REFUSED => Ok(None),
             _ => Err(a.error("status")),
         }
     }
 
     async fn send(&self, agent: &str, text: &str) -> Result<()> {
         ensure!(!text.trim().is_empty(), "there is nothing to send");
-        let queued = self.check(None, &strings(&["send", agent, "--queue", "--json", "-p", "-"]), Some(text)).await;
-        if queued.is_ok() {
-            return Ok(());
+        let send = async |how: &str| {
+            self.run(None, &strings(&["send", agent, how, "--json", "-p", "-"]), Some(text), COMMAND_LIMIT).await
+        };
+        let mut a = send("--queue").await?;
+        if a.code != 0 && a.code != NOT_RUNNING {
+            // Nothing runs in the tab any more: bring the conversation back.
+            let resumed = send("--resume").await?;
+            if resumed.code == 0 {
+                a = resumed;
+            }
         }
-        // Nothing runs in the tab any more: bring the conversation back.
-        match self.check(None, &strings(&["send", agent, "--resume", "--json", "-p", "-"]), Some(text)).await {
-            Ok(_) => Ok(()),
-            Err(_) => queued.map(drop),
-        }
+        if a.code == 0 { Ok(()) } else { Err(a.error("send")) }
     }
 
     async fn wait(&self, agent: &str, limit: Duration) -> Result<WaitOutcome> {
@@ -201,7 +214,14 @@ impl AgentRunner for TermicRunner {
         }
     }
 
-    async fn stop(&self, agent: &str) -> Result<()> {
-        self.check(None, &strings(&["archive", agent, "--yes", "--json"]), None).await.map(drop)
+    async fn stop(&self, agent: &AgentRef) -> Result<()> {
+        // First, because an agent without its token can do nothing more here.
+        let _ = std::fs::remove_file(token_file(&self.tokens, &agent.name));
+        self.check(None, &strings(&["archive", &agent.id, "--yes", "--json"]), None).await.map(drop)
+    }
+
+    fn isolates(&self) -> bool {
+        // Termic's sandbox is Seatbelt.
+        cfg!(target_os = "macos")
     }
 }

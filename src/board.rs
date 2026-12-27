@@ -96,18 +96,6 @@ impl Board {
         Board { url: url.trim_end_matches('/').into(), config_home, http, session: RwLock::new(None) }
     }
 
-    /// Connects now, so that a wrong address or a missing token shows at once.
-    pub async fn connect_with_config_home(url: &str, config_home: Option<PathBuf>) -> Result<Board> {
-        let board = Board::new(url, config_home);
-        board.connect().await?;
-        Ok(board)
-    }
-
-    /// Makes sure we know who we are on Board, which [`Board::mention`] needs.
-    pub async fn connect(&self) -> Result<()> {
-        self.session().await.map(drop)
-    }
-
     pub fn url(&self) -> &str {
         &self.url
     }
@@ -125,7 +113,7 @@ impl Board {
             .or_else(|| std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()).map(PathBuf::from))
             .or_else(|| std::env::home_dir().map(|h| h.join(".config")))
             .ok_or_else(|| BoardError::Unavailable("no home folder".into()))?;
-        let hash: String = Sha256::digest(&self.url).iter().map(|b| format!("{b:02x}")).collect();
+        let hash = format!("{:x}", Sha256::digest(&self.url));
         let file = home.join("board/local").join(format!("{}.json", &hash[..32]));
         let saved = std::fs::read_to_string(&file)
             .map_err(|e| BoardError::Unavailable(format!("no token at {}: {e}", file.display())))?;
@@ -194,22 +182,22 @@ impl Board {
     }
 
     /// Text that makes a message reach `who`'s inbox.
-    pub fn mention(&self, who: &str) -> String {
-        match &*self.session.read().unwrap() {
-            Some(s) => format!("@[{}]", self.actor(&s.principal, who)),
-            None => format!("@{who}"),
-        }
+    pub async fn mention(&self, who: &str) -> Result<String> {
+        Ok(format!("@[{}]", self.actor(&self.session().await?.principal, who)))
     }
 
-    /// Posts a message, or a reply in `thread`, once for each idempotency key.
-    pub async fn post(&self, key: &str, channel: &str, thread: Option<&str>, who: &str, text: &str) -> Result<String> {
-        let text = shorten(text, MAX_TEXT);
-        let body = match thread {
-            Some(re) => json!({"re": re, "text": text, "id": key}),
-            None => json!({"channel": channel, "text": text, "id": key}),
-        };
-        let answer = self.post_json("/messages", Some(who), body).await?;
-        Ok(string(&answer["message"]["id"]))
+    /// Starts a thread, once for each idempotency key.
+    pub async fn start_thread(&self, key: &str, channel: &str, who: &str, text: &str) -> Result<String> {
+        self.post(who, json!({"channel": channel, "text": shorten(text, MAX_TEXT), "id": key})).await
+    }
+
+    /// Posts in a thread, once for each idempotency key.
+    pub async fn reply(&self, key: &str, thread: &str, who: &str, text: &str) -> Result<String> {
+        self.post(who, json!({"re": thread, "text": shorten(text, MAX_TEXT), "id": key})).await
+    }
+
+    async fn post(&self, who: &str, body: Value) -> Result<String> {
+        Ok(string(&self.post_json("/messages", Some(who), body).await?["message"]["id"]))
     }
 
     pub async fn thread(&self, id: &str) -> Result<Vec<Message>> {

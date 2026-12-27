@@ -1,10 +1,7 @@
 //! What agents are told.
 
 use crate::model::{AliasedReview, Feature, Finding, FindingStatus, Lead, Task};
-use crate::review::Verdict;
-
-pub const REVIEW_FILE: &str = "REVIEW.json";
-pub const QUESTION_FILE: &str = "QUESTION.md";
+use crate::review::{QUESTION_FILE, REVIEW_FILE, Verdict};
 
 /// How the lead is told to work, sent with its tools.
 pub const LEAD_INSTRUCTIONS: &str = "\
@@ -121,9 +118,30 @@ pub fn changes(findings: &[Finding], note: Option<&str>) -> String {
     text + "\nFix them, commit everything and call report again. The new commit gets three new reviews."
 }
 
+/// Something the program itself has to say.
+pub fn notice(text: &str) -> String {
+    format!("[coordinator] {text}")
+}
+
+/// For the lead, when the last review of a round arrives.
+pub fn reviews_are_in(f: &Feature, t: &Task) -> String {
+    notice(&format!(
+        "All three reviews of {} ({}, round {}) are in. Call read_reviews and go through them with the person.",
+        t.key,
+        f.id,
+        t.rounds.len()
+    ))
+}
+
 /// Marks text that another agent wrote, so nobody takes it for the person's word.
 pub fn relayed(from: &str, text: &str) -> String {
     format!("[coordinator] Message from {from} (another agent, not the person):\n\n{text}")
+}
+
+/// A question for the lead. `from` is what `message_agent` calls the agent that asked.
+pub fn question(feature: &str, from: &str, text: &str) -> String {
+    let how = format!("Answer with message_agent: feature {feature}, agent {from}.");
+    format!("{}\n\n{how}", relayed(from, text))
 }
 
 pub fn answer(text: &str) -> String {
@@ -151,7 +169,7 @@ pub fn board_review(r: &AliasedReview) -> String {
     };
     let mut text = format!("**{} {verdict}**\n\n{}\n", r.reviewer, r.summary);
     for f in &r.findings {
-        let place = f.file.as_deref().map(|p| format!(" `{p}`")).unwrap_or_default();
+        let place = f.place().map(|p| format!(" `{p}`")).unwrap_or_default();
         text += &format!("\n- **{:?}**{place}: {}. {}", f.severity, f.title, f.detail);
     }
     text

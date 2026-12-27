@@ -4,15 +4,34 @@ pub mod agent;
 pub mod lead;
 
 use rmcp::ErrorData;
+use rmcp::handler::server::common::FromContextPart;
+use rmcp::handler::server::tool::ToolCallContext;
 use rmcp::model::{CallToolResult, ContentBlock};
-use rmcp::service::{RequestContext, RoleServer};
+
+use crate::coordinator::CoderId;
+
+/// The lead behind a call.
+#[derive(Debug, Clone)]
+pub struct LeadId(pub String);
 
 /// Who is calling, as the door they came through established.
-fn caller<T: Clone + Send + Sync + 'static>(context: &RequestContext<RoleServer>) -> Result<T, ErrorData> {
-    let parts = context.extensions.get::<axum::http::request::Parts>();
+fn caller<S, T: Clone + Send + Sync + 'static>(call: &ToolCallContext<'_, S>) -> Result<T, ErrorData> {
+    let parts = call.request_context.extensions.get::<axum::http::request::Parts>();
     parts
         .and_then(|p| p.extensions.get::<T>().cloned())
         .ok_or_else(|| ErrorData::internal_error("the caller is unknown", None))
+}
+
+impl<S> FromContextPart<ToolCallContext<'_, S>> for LeadId {
+    fn from_context_part(call: &mut ToolCallContext<'_, S>) -> Result<Self, ErrorData> {
+        caller(call)
+    }
+}
+
+impl<S> FromContextPart<ToolCallContext<'_, S>> for CoderId {
+    fn from_context_part(call: &mut ToolCallContext<'_, S>) -> Result<Self, ErrorData> {
+        caller(call)
+    }
 }
 
 /// A refusal is an answer the agent can act on, so it is a tool error and not a protocol error.

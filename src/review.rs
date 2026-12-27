@@ -1,7 +1,12 @@
-//! The `REVIEW.json` file a reviewer writes.
+//! What a reviewer leaves in its folder: a review in `REVIEW.json`, or a question.
+
+use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
+
+pub const REVIEW_FILE: &str = "REVIEW.json";
+pub const QUESTION_FILE: &str = "QUESTION.md";
 
 /// The largest review or question file that is read.
 pub const MAX_FILE_BYTES: usize = 256 * 1024;
@@ -36,6 +41,14 @@ pub struct ReviewFinding {
     pub line: Option<u32>,
     pub title: String,
     pub detail: String,
+}
+
+impl ReviewFinding {
+    /// Where it is, such as `src/x.rs:12`.
+    pub fn place(&self) -> Option<String> {
+        let file = self.file.as_ref()?;
+        Some(self.line.map_or_else(|| file.clone(), |line| format!("{file}:{line}")))
+    }
 }
 
 /// What a reviewer says about a blocking finding from an earlier round.
@@ -84,5 +97,61 @@ impl ReviewDoc {
             }
             _ => Ok(doc),
         }
+    }
+}
+
+/// The folder a reviewer works in.
+pub struct ReviewFolder(pub PathBuf);
+
+pub enum Answer {
+    Review(ReviewDoc),
+    Question(String),
+}
+
+impl ReviewFolder {
+    /// Removes files with these names that are part of the commit, which this reviewer didn't
+    /// write.
+    pub fn clear(&self) {
+        let _ = std::fs::remove_file(self.0.join(REVIEW_FILE));
+        self.clear_question();
+    }
+
+    pub fn clear_question(&self) {
+        let _ = std::fs::remove_file(self.0.join(QUESTION_FILE));
+    }
+
+    /// The finished review, or else a question. The error says what is wrong with the review.
+    pub fn read(&self, commit: &str, previous: &[String]) -> Result<Answer> {
+        let review = self.file(REVIEW_FILE).and_then(|text| {
+            ReviewDoc::parse(&text.with_context(|| format!("there is no {REVIEW_FILE}"))?, commit, previous)
+        });
+        match review {
+            Ok(review) => Ok(Answer::Review(review)),
+            Err(problem) => {
+                let question = self.file(QUESTION_FILE)?.filter(|q| !q.trim().is_empty());
+                question.map(Answer::Question).ok_or(problem)
+            }
+        }
+    }
+
+    /// Reads a file the reviewer wrote, or `None` when there is none. It could be anything, so a
+    /// link, a pipe or a huge file is refused.
+    fn file(&self, name: &str) -> Result<Option<String>> {
+        use std::io::Read;
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let mut options = std::fs::File::options();
+        let file = options.read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(self.0.join(name));
+        let file = match file {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e).with_context(|| format!("{name} can't be read")),
+        };
+        let about = file.metadata()?;
+        ensure!(about.is_file(), "{name} isn't a normal file");
+        ensure!(about.len() <= MAX_FILE_BYTES as u64, "{name} is too large (over {} KB)", MAX_FILE_BYTES / 1024);
+        let mut text = String::new();
+        file.take(MAX_FILE_BYTES as u64).read_to_string(&mut text).with_context(|| format!("{name} isn't text"))?;
+        Ok(Some(text))
     }
 }

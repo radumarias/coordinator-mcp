@@ -2,8 +2,8 @@ use coordinator_mcp::board::{Board, BoardError, NewTask};
 
 use crate::support::Board as Server;
 
-async fn client(server: &Server) -> Board {
-    Board::connect_with_config_home(&server.url, Some(server.config_home.clone())).await.unwrap()
+fn client(server: &Server) -> Board {
+    Board::new(&server.url, Some(server.config_home.clone()))
 }
 
 fn task<'a>(key: &'a str, text: &'a str, who: &'a str, needs: &'a [String]) -> NewTask<'a> {
@@ -14,7 +14,7 @@ fn task<'a>(key: &'a str, text: &'a str, who: &'a str, needs: &'a [String]) -> N
 async fn board_keeps_the_order_and_who_may_take_what() {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path());
-    let b = client(&server).await;
+    let b = client(&server);
     let code = b.create_task(&task("k1", "code", "f1/api", &[])).await.unwrap();
     assert_eq!(b.create_task(&task("k1", "code", "f1/api", &[])).await.unwrap(), code, "a repeat makes nothing new");
     let needs = [code.clone()];
@@ -37,7 +37,7 @@ async fn board_keeps_the_order_and_who_may_take_what() {
 async fn a_task_can_be_held_for_an_answer_and_called_off() {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path());
-    let b = client(&server).await;
+    let b = client(&server);
     let id = b.create_task(&task("k1", "code", "f1/api", &[])).await.unwrap();
     let claim = b.claim(&id, "f1/api").await.unwrap();
     b.block(&id, "f1/api", Some(&claim), "Which port?").await.unwrap();
@@ -52,14 +52,14 @@ async fn a_task_can_be_held_for_an_answer_and_called_off() {
 async fn messages_reach_the_agents_they_name() {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path());
-    let b = client(&server).await;
-    let thread = b.post("m0", "coord/f1", None, "lead", "Feature f1").await.unwrap();
-    b.post("m1", "coord/f1", Some(&thread), "f1/api", "joined").await.unwrap();
-    b.post("m2", "coord/f1", Some(&thread), "f1/ui", "joined").await.unwrap();
+    let b = client(&server);
+    let thread = b.start_thread("m0", "coord/f1", "lead", "Feature f1").await.unwrap();
+    b.reply("m1", &thread, "f1/api", "joined").await.unwrap();
+    b.reply("m2", &thread, "f1/ui", "joined").await.unwrap();
     b.inbox("f1/api").await.unwrap();
-    let text = format!("{} what does the API return?", b.mention("f1/api"));
-    let id = b.post("m3", "coord/f1", Some(&thread), "f1/ui", &text).await.unwrap();
-    assert_eq!(b.post("m3", "coord/f1", Some(&thread), "f1/ui", &text).await.unwrap(), id, "a retry posts once");
+    let text = format!("{} what does the API return?", b.mention("f1/api").await.unwrap());
+    let id = b.reply("m3", &thread, "f1/ui", &text).await.unwrap();
+    assert_eq!(b.reply("m3", &thread, "f1/ui", &text).await.unwrap(), id, "a retry posts once");
 
     let messages = b.thread(&thread).await.unwrap();
     assert_eq!(messages.len(), 4);
@@ -74,7 +74,8 @@ async fn messages_reach_the_agents_they_name() {
 async fn a_board_that_is_down_is_a_different_error_from_a_refusal() {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path());
-    let b = client(&server).await;
+    let b = client(&server);
+    assert!(matches!(b.task_state("1").await, Err(BoardError::Refused { .. })));
     drop(server);
     assert!(matches!(b.task_state("1").await, Err(BoardError::Unavailable(_))));
 }

@@ -32,14 +32,6 @@ impl Provider {
             Provider::Antigravity => "antigravity",
         }
     }
-
-    /// The id of this provider's agent in Termic.
-    pub fn termic_agent(self) -> &'static str {
-        match self {
-            Provider::Antigravity => "agy",
-            other => other.slug(),
-        }
-    }
 }
 
 impl fmt::Display for Provider {
@@ -60,12 +52,23 @@ pub struct AgentRef {
     pub path: PathBuf,
 }
 
-/// How a watched agent is doing. Reset whenever somebody writes to it.
+/// Somebody at work on a task: its coder, or a reviewer of one commit.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Worker {
+    /// `None` until it has been started.
+    pub agent: Option<AgentRef>,
+    /// What it asked, until the lead answers.
+    pub question: Option<String>,
+    pub watch: Watch,
+}
+
+/// How a worker is doing. Reset whenever somebody writes to it.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Watch {
     /// When it was started, written to, or last reminded, in Unix milliseconds.
     pub since: u64,
-    pub reminders: u32,
+    /// Reminders sent, or attempts to start it that failed.
+    pub attempts: u32,
     /// Why a person should look at it.
     pub attention: Option<String>,
 }
@@ -141,11 +144,9 @@ pub struct Task {
     pub needs: Vec<String>,
     pub coder: Provider,
     pub phase: Phase,
-    pub agent: Option<AgentRef>,
+    pub worker: Worker,
     /// SHA-256 of the token the coder signs its calls with.
     pub token_sha: Option<String>,
-    pub question: Option<String>,
-    pub watch: Watch,
     pub rounds: Vec<Round>,
     pub findings: Vec<Finding>,
     pub merged: Option<String>,
@@ -163,9 +164,7 @@ pub struct Round {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReviewSlot {
     pub provider: Provider,
-    pub agent: Option<AgentRef>,
-    pub question: Option<String>,
-    pub watch: Watch,
+    pub worker: Worker,
     /// Sealed: only [`Task::unsealed_reviews`] hands this out.
     pub review: Option<ReviewDoc>,
 }
@@ -195,15 +194,17 @@ impl std::ops::Deref for Finding {
     }
 }
 
+impl Finding {
+    pub fn is_open(&self, severity: Severity) -> bool {
+        self.severity == severity && self.status == FindingStatus::Open
+    }
+}
+
 impl fmt::Display for Finding {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}: {}", self.id, self.title)?;
-        if let Some(file) = &self.file {
-            write!(f, " ({file}")?;
-            if let Some(line) = self.line {
-                write!(f, ":{line}")?;
-            }
-            write!(f, ")")?;
+        if let Some(place) = self.place() {
+            write!(f, " ({place})")?;
         }
         write!(f, "\n{}", self.detail)
     }
@@ -216,6 +217,8 @@ pub struct AliasedReview {
     pub verdict: Verdict,
     pub summary: String,
     pub previous: Vec<Previous>,
+    /// Left out here: the lead reads them as [`Finding`]s, with ids.
+    #[serde(skip)]
     pub findings: Vec<ReviewFinding>,
 }
 
@@ -256,20 +259,15 @@ impl Feature {
                 );
             }
         }
-        let mut placed: Vec<&str> = vec![];
-        while placed.len() < draft.tasks.len() {
-            let next = draft
-                .tasks
-                .iter()
-                .find(|t| !placed.contains(&t.key.as_str()) && t.needs.iter().all(|n| placed.contains(&n.as_str())))
-                .context("some tasks wait for each other, so none of them could start")?;
-            placed.push(&next.key);
-        }
         // Kept in an order where each task comes after the ones it needs.
-        let order: Vec<String> = placed.into_iter().map(str::to_string).collect();
-        let mut drafts = draft.tasks;
-        drafts.sort_by_key(|t| order.iter().position(|k| *k == t.key));
-        let tasks = drafts
+        let mut rest = draft.tasks;
+        let mut ordered: Vec<TaskDraft> = vec![];
+        while !rest.is_empty() {
+            let placed = |need: &String| ordered.iter().any(|t| t.key == *need);
+            let next = rest.iter().position(|t| t.needs.iter().all(placed));
+            ordered.push(rest.remove(next.context("some tasks wait for each other, so none of them could start")?));
+        }
+        let tasks = ordered
             .into_iter()
             .map(|t| Task {
                 key: t.key,
@@ -278,10 +276,8 @@ impl Feature {
                 needs: t.needs,
                 coder: t.coder.unwrap_or(Provider::Claude),
                 phase: Phase::Waiting,
-                agent: None,
+                worker: Worker::default(),
                 token_sha: None,
-                question: None,
-                watch: Watch::default(),
                 rounds: vec![],
                 findings: vec![],
                 merged: None,
@@ -308,26 +304,19 @@ impl Feature {
         self.tasks.iter_mut().find(|t| t.key == key).with_context(|| format!("{id} has no task called {key}"))
     }
 
+    /// Lets tasks begin once everything they need is merged.
+    pub fn release_tasks(&mut self) {
+        let merged: Vec<_> = self.tasks.iter().filter(|t| t.phase == Phase::Merged).map(|t| t.key.clone()).collect();
+        for t in self.tasks.iter_mut().filter(|t| t.phase == Phase::Waiting) {
+            if t.needs.iter().all(|n| merged.contains(n)) {
+                t.phase = Phase::Coding;
+            }
+        }
+    }
+
     /// The Board channel for this feature.
     pub fn channel(&self) -> String {
         format!("coord/{}-{}", self.id, self.uid)
-    }
-
-    /// The name a coder writes under on Board.
-    pub fn coder_profile(&self, task: &str) -> String {
-        format!("{}/{task}", self.id)
-    }
-
-    pub fn reviewer_profile(&self, task: &str, provider: Provider) -> String {
-        format!("{}/{task}-{}", self.id, provider.slug())
-    }
-
-    pub fn coder_name(&self, task: &str) -> String {
-        format!("{}-{task}-{}", self.id, self.uid)
-    }
-
-    pub fn reviewer_name(&self, task: &str, round: u32, provider: Provider) -> String {
-        format!("{}-{task}-r{round}-{}-{}", self.id, provider.slug(), self.uid)
     }
 }
 
@@ -343,12 +332,22 @@ impl Task {
         self.rounds.last()
     }
 
+    /// The round the coder is working towards, or that is being reviewed.
+    pub fn current_round(&self) -> u32 {
+        self.rounds.len() as u32 + u32::from(matches!(self.phase, Phase::Waiting | Phase::Coding))
+    }
+
     pub fn slot_mut(&mut self, provider: Provider) -> Option<&mut ReviewSlot> {
         self.rounds.last_mut()?.reviews.iter_mut().find(|s| s.provider == provider)
     }
 
     pub fn open_blockers(&self) -> Vec<&Finding> {
-        self.findings.iter().filter(|f| f.severity == Severity::Blocking && f.status == FindingStatus::Open).collect()
+        self.findings.iter().filter(|f| f.is_open(Severity::Blocking)).collect()
+    }
+
+    /// Open findings that don't stop a merge.
+    pub fn open_minor(&self) -> Vec<&Finding> {
+        self.findings.iter().filter(|f| f.is_open(Severity::Minor)).collect()
     }
 
     /// The findings every reviewer of the current round has to answer.
@@ -372,13 +371,7 @@ impl Task {
             commit: commit.into(),
             reviews: order
                 .into_iter()
-                .map(|provider| ReviewSlot {
-                    provider,
-                    agent: None,
-                    question: None,
-                    watch: Watch::default(),
-                    review: None,
-                })
+                .map(|provider| ReviewSlot { provider, worker: Worker::default(), review: None })
                 .collect(),
         });
         Ok(self.rounds.last().expect("just pushed"))
@@ -392,7 +385,6 @@ impl Task {
         let slot = round.reviews.iter_mut().find(|s| s.provider == provider).context("not a reviewer of this round")?;
         ensure!(slot.review.is_none(), "{provider} has already reviewed this commit");
         slot.review = Some(review);
-        slot.question = None;
         let missing = round.missing();
         if missing > 0 {
             return Ok(RoundProgress::Waiting(missing));
@@ -400,9 +392,7 @@ impl Task {
         self.phase = Phase::Reviewed;
         let number = round.number;
         let reviews: Vec<_> = round.reviews.iter().filter_map(|s| s.review.clone()).collect();
-        for f in
-            self.findings.iter_mut().filter(|f| f.severity == Severity::Blocking && f.status == FindingStatus::Open)
-        {
+        for f in self.findings.iter_mut().filter(|f| f.is_open(Severity::Blocking)) {
             let fixed = |r: &ReviewDoc| r.previous.iter().any(|p| p.id == f.id && p.status == PreviousStatus::Fixed);
             if reviews.iter().all(fixed) {
                 f.status = FindingStatus::Fixed { round: number };
@@ -479,7 +469,7 @@ impl Task {
         let send: Vec<Finding> = self
             .findings
             .iter()
-            .filter(|f| f.status == FindingStatus::Open && (f.severity == Severity::Blocking || also.contains(&f.id)))
+            .filter(|f| f.is_open(Severity::Blocking) || (f.is_open(Severity::Minor) && also.contains(&f.id)))
             .cloned()
             .collect();
         ensure!(
@@ -510,8 +500,13 @@ impl Task {
 }
 
 impl Round {
+    /// The reviewers whose review isn't in.
+    pub fn pending(&self) -> impl Iterator<Item = &ReviewSlot> {
+        self.reviews.iter().filter(|s| s.review.is_none())
+    }
+
     pub fn missing(&self) -> usize {
-        self.reviews.iter().filter(|s| s.review.is_none()).count()
+        self.pending().count()
     }
 }
 
@@ -566,7 +561,6 @@ pub enum BoardOp {
     },
     Say {
         thread: String,
-        channel: String,
         who: String,
         to: Option<String>,
         text: String,
@@ -612,10 +606,26 @@ pub struct QueuedOp {
     pub op: BoardOp,
 }
 
-/// An agent whose work is over, until it has been stopped and its files removed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Recipient {
+    /// Whichever agent leads now.
+    Lead(String),
+    Agent(AgentRef),
+}
+
+/// A message to type to an agent, kept until it has been delivered.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Letter {
+    pub to: Recipient,
+    pub text: String,
+}
+
+/// An agent whose work is over, until it has been stopped and its files removed.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Retired {
     pub agent: AgentRef,
+    pub lead: String,
     /// Set for a reviewer, whose worktree the coordinator made.
     pub review_of: Option<PathBuf>,
     pub attempts: u32,
@@ -631,6 +641,7 @@ pub struct State {
     pub features: Vec<Feature>,
     pub approvals: Vec<Approval>,
     pub board_ops: VecDeque<QueuedOp>,
+    pub letters: VecDeque<Letter>,
     /// Board's id for each of our keys.
     pub board_ids: BTreeMap<String, String>,
     pub claims: BTreeMap<String, HeldClaim>,
@@ -662,5 +673,37 @@ impl State {
         self.next_op += 1;
         let id = format!("{}-{:08x}", self.next_op, rand::random::<u32>());
         self.board_ops.push_back(QueuedOp { id, op });
+    }
+
+    pub fn tell(&mut self, to: Recipient, text: String) {
+        self.letters.push_back(Letter { to, text });
+    }
+
+    pub fn tell_lead(&mut self, lead: &str, text: String) {
+        self.tell(Recipient::Lead(lead.into()), text);
+    }
+
+    /// Puts an agent on the list to stop. `reviewer` agents work in a worktree the coordinator
+    /// made.
+    pub fn retire(&mut self, lead: &str, agent: AgentRef, reviewer: bool) {
+        let to = Recipient::Agent(agent.clone());
+        self.letters.retain(|l| l.to != to);
+        let repo = self.lead(lead).ok().map(|l| l.repo.clone());
+        self.retired.push(Retired { agent, lead: lead.into(), review_of: repo.filter(|_| reviewer), attempts: 0 });
+    }
+
+    /// Whether the plan still allows this, as far as the state can tell.
+    pub fn check(&self, action: &Action) -> Result<()> {
+        let f = self.feature(action.feature())?;
+        if let Action::Start { .. } = action {
+            ensure!(f.state == FeatureState::Draft, "{} has already started or was cancelled", f.id);
+            return Ok(());
+        }
+        ensure!(f.state == FeatureState::Running, "{} isn't running", f.id);
+        match action {
+            Action::Start { .. } => Ok(()),
+            Action::Merge { task, commit, .. } => f.task(task)?.merge_gate(commit, true).map(drop),
+            Action::Waive { task, finding, reason, .. } => f.task(task)?.clone().waive(finding, reason),
+        }
     }
 }

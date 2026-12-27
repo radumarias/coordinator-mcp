@@ -1,14 +1,13 @@
-use coordinator_mcp::model::{Feature, Provider};
+use coordinator_mcp::model::Feature;
 use coordinator_mcp::prompts;
 
-use crate::plan::{draft, task};
+use crate::plan::{build, draft, task};
 
 const C1: &str = "1111111111111111111111111111111111111111";
 const BASE: &str = "2222222222222222222222222222222222222222";
 
 fn feature() -> Feature {
-    Feature::from_draft("f1".into(), "ab12cd".into(), "l1".into(), draft(vec![task("api", &[]), task("ui", &[])]))
-        .unwrap()
+    build(draft(vec![task("api", &[]), task("ui", &[])])).unwrap()
 }
 
 #[test]
@@ -33,7 +32,6 @@ fn the_reviewer_sees_the_commit_and_the_file_format_but_no_other_provider() {
     for other in ["Codex", "Antigravity", "codex", "antigravity"] {
         assert!(!p.contains(other), "names {other}");
     }
-    let _ = Provider::Codex;
 }
 
 #[test]

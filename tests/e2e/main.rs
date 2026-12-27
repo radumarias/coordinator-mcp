@@ -422,3 +422,39 @@ async fn it_starts_a_board_of_its_own_and_stops_it_again() {
     assert!(coord.wait().unwrap().success(), "a plain kill is a normal way to stop it");
     eventually("Board to stop", async || (!up(board).await).then_some(())).await;
 }
+
+#[tokio::test]
+async fn a_message_waits_until_termic_is_back() {
+    let w = World::new().await;
+    let lead = w.lead(Person::Approves, Protocol::Current).await;
+    let f = w.started(&lead, &[("api", &[])]).await;
+    let (agent, coder) = w.coder("f1-api").await;
+    let c = w.finish(&agent, &coder, "a.rs", "1").await;
+    w.review("f1-api", 1, "codex", block(&c, "zebra race")).await;
+    w.review("f1-api", 1, "claude", approve(&c, &[])).await;
+    w.review("f1-api", 1, "antigravity", approve(&c, &[])).await;
+    w.reviews(&lead, &f, "api").await;
+    let closed = w.dir.path().join("termic/app-not-running");
+    std::fs::write(&closed, "").unwrap();
+    lead.call("request_changes", json!({"feature": f, "task": "api"})).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(agent.inbox().is_empty());
+    std::fs::remove_file(&closed).unwrap();
+    agent.told("zebra race").await;
+}
+
+#[tokio::test]
+async fn a_question_that_no_longer_fits_is_withdrawn() {
+    let w = World::new().await;
+    let lead = w.lead(Person::Approves, Protocol::Current).await;
+    let f = w.started(&lead, &[("api", &[])]).await;
+    let (agent, coder) = w.coder("f1-api").await;
+    let c = w.finish(&agent, &coder, "a.rs", "1").await;
+    w.all_approve("f1-api", 1, &c, &[]).await;
+    w.reviews(&lead, &f, "api").await;
+    let quiet = w.connect(&w.agent("coord-lead").await, Person::CannotBeAsked, Protocol::Current).await;
+    assert!(quiet.call("merge", json!({"feature": f, "task": "api"})).await.unwrap().contains("coord approve 2"));
+    assert!(lead.call("status", json!({})).await.unwrap().contains("coord approve 2"));
+    lead.call("request_changes", json!({"feature": f, "task": "api", "note": "Rename it"})).await.unwrap();
+    assert!(!lead.call("status", json!({})).await.unwrap().contains("coord approve 2"));
+}

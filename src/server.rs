@@ -16,8 +16,9 @@ use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, Stream
 use serde::{Deserialize, Serialize};
 
 use crate::coordinator::{Coordinator, new_token, token_sha};
+use crate::mcp::LeadId;
 use crate::mcp::agent::AgentTools;
-use crate::mcp::lead::{LeadId, LeadTools};
+use crate::mcp::lead::LeadTools;
 use crate::store::write_private;
 
 pub const ADMIN_TOKEN_FILE: &str = "admin.token";

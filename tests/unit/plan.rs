@@ -14,7 +14,7 @@ pub fn draft(tasks: Vec<TaskDraft>) -> PlanDraft {
     PlanDraft { title: "Retry uploads".into(), request: "Add retry".into(), tasks, reviewers: None }
 }
 
-fn build(d: PlanDraft) -> anyhow::Result<Feature> {
+pub fn build(d: PlanDraft) -> anyhow::Result<Feature> {
     Feature::from_draft("f1".into(), "ab12cd".into(), "l1".into(), d)
 }
 
@@ -62,11 +62,4 @@ fn antigravity_cannot_be_the_coder_yet() {
     t.coder = Some(Provider::Antigravity);
     let err = build(draft(vec![t])).unwrap_err().to_string();
     assert!(err.contains("Antigravity"), "{err}");
-}
-
-#[test]
-fn providers_map_to_the_agents_termic_knows() {
-    assert_eq!(Provider::Claude.termic_agent(), "claude");
-    assert_eq!(Provider::Codex.termic_agent(), "codex");
-    assert_eq!(Provider::Antigravity.termic_agent(), "agy");
 }

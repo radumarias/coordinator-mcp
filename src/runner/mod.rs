@@ -27,8 +27,6 @@ pub enum Place {
 pub struct McpAccess {
     pub url: String,
     pub token: String,
-    /// A private folder for the files that carry the token.
-    pub dir: PathBuf,
 }
 
 #[derive(Debug, Clone)]
@@ -63,6 +61,8 @@ pub trait AgentRunner: Send + Sync {
     /// Types a message to the agent once it has finished its current step.
     async fn send(&self, agent: &str, text: &str) -> Result<()>;
     async fn wait(&self, agent: &str, limit: Duration) -> Result<WaitOutcome>;
-    /// Stops the agent and removes its worktree. Its branch stays.
-    async fn stop(&self, agent: &str) -> Result<()>;
+    /// Stops the agent and removes its worktree and token. Its branch stays.
+    async fn stop(&self, agent: &AgentRef) -> Result<()>;
+    /// Whether `sandboxed` keeps agents out of each other's folders on this machine.
+    fn isolates(&self) -> bool;
 }

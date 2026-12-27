@@ -7,16 +7,16 @@ use std::time::Duration;
 use rmcp::handler::server::tool::{InputResponses, RequestState};
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{
-    CallToolResponse, CallToolResult, ElicitRequest, ElicitRequestParams, InputRequest, InputRequests,
-    InputRequiredResult, ProtocolVersion, ServerCapabilities, ServerConfig,
+    CallToolResponse, CallToolResult, ElicitRequest, ElicitRequestParams, ElicitationSchema, EnumSchema, InputRequest,
+    InputRequests, InputRequiredResult, ProtocolVersion, ServerCapabilities, ServerConfig,
 };
 use rmcp::service::{RequestContext, RoleServer};
 use rmcp::{ErrorData, ServerHandler, tool, tool_handler, tool_router};
 use schemars::JsonSchema;
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::Value;
 
-use super::{answer, caller};
+use super::{LeadId, answer};
 use crate::coordinator::Coordinator;
 use crate::model::{Approval, PlanDraft};
 use crate::prompts::LEAD_INSTRUCTIONS;
@@ -29,9 +29,6 @@ type Asked = Result<CallToolResponse, ErrorData>;
 const ASK_LIMIT: Duration = Duration::from_secs(240);
 /// The name of the one question in a round trip.
 const DECISION: &str = "decision";
-
-#[derive(Debug, Clone)]
-pub struct LeadId(pub String);
 
 #[derive(Clone)]
 pub struct LeadTools(pub Arc<Coordinator>);
@@ -97,88 +94,75 @@ fn decision(answer: &Value) -> Decision {
     }
 }
 
-fn form(question: &str) -> Result<ElicitRequestParams, ErrorData> {
-    let schema = json!({
-        "type": "object",
-        "properties": {DECISION: {"type": "string", "title": "Your decision", "enum": ["approve", "reject"]}},
-        "required": [DECISION],
-    });
-    let requested_schema =
-        serde_json::from_value(schema).map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
-    Ok(ElicitRequestParams::FormElicitationParams { meta: None, message: question.into(), requested_schema })
+fn form(question: &str) -> ElicitRequestParams {
+    let choices = EnumSchema::builder(vec!["approve".into(), "reject".into()]).title("Your decision").build();
+    let schema = ElicitationSchema::builder().required_enum_schema(DECISION, choices).build();
+    ElicitRequestParams::FormElicitationParams {
+        meta: None,
+        message: question.into(),
+        requested_schema: schema.expect("a constant schema"),
+    }
 }
 
 #[tool_router]
 impl LeadTools {
     #[tool(description = "Save a plan for a feature: its coding tasks and what each needs. Nothing starts yet.")]
-    async fn draft_plan(
-        &self,
-        Parameters(draft): Parameters<PlanDraft>,
-        context: RequestContext<RoleServer>,
-    ) -> Called {
-        Ok(answer(self.0.draft_plan(&caller::<LeadId>(&context)?.0, draft).await))
+    async fn draft_plan(&self, LeadId(lead): LeadId, Parameters(draft): Parameters<PlanDraft>) -> Called {
+        Ok(answer(self.0.draft_plan(&lead, draft).await))
     }
 
     #[tool(description = "Ask the person to approve a drafted plan, and start its coders.")]
     async fn start_plan(
         &self,
+        LeadId(lead): LeadId,
         Parameters(a): Parameters<FeatureArgs>,
         state: RequestState,
         responses: InputResponses,
         context: RequestContext<RoleServer>,
     ) -> Asked {
-        let approval = self.0.propose_start(&caller::<LeadId>(&context)?.0, &a.feature).await;
+        let approval = self.0.propose_start(&lead, &a.feature).await;
         self.ask(approval, Reply(state, responses), &context).await
     }
 
     #[tool(description = "Stop a feature's agents. Finished merges and all branches stay.")]
-    async fn cancel_plan(&self, Parameters(a): Parameters<FeatureArgs>, context: RequestContext<RoleServer>) -> Called {
-        Ok(answer(self.0.cancel_plan(&caller::<LeadId>(&context)?.0, &a.feature).await))
+    async fn cancel_plan(&self, LeadId(lead): LeadId, Parameters(a): Parameters<FeatureArgs>) -> Called {
+        Ok(answer(self.0.cancel_plan(&lead, &a.feature).await))
     }
 
     #[tool(description = "See what runs and what needs you or the person.")]
-    async fn status(&self, context: RequestContext<RoleServer>) -> Called {
-        Ok(answer(Ok(self.0.status(Some(&caller::<LeadId>(&context)?.0)).await)))
+    async fn status(&self, LeadId(lead): LeadId) -> Called {
+        Ok(answer(Ok(self.0.status(Some(&lead)).await)))
     }
 
     #[tool(description = "Answer a coder, or a reviewer that asked something.")]
-    async fn message_agent(
-        &self,
-        Parameters(a): Parameters<MessageArgs>,
-        context: RequestContext<RoleServer>,
-    ) -> Called {
-        Ok(answer(self.0.message_agent(&caller::<LeadId>(&context)?.0, &a.feature, &a.agent, &a.text).await))
+    async fn message_agent(&self, LeadId(lead): LeadId, Parameters(a): Parameters<MessageArgs>) -> Called {
+        Ok(answer(self.0.message_agent(&lead, &a.feature, &a.agent, &a.text).await))
     }
 
     #[tool(description = "Read the discussion of a feature.")]
-    async fn read_thread(&self, Parameters(a): Parameters<FeatureArgs>, context: RequestContext<RoleServer>) -> Called {
-        Ok(answer(self.0.read_thread(Some(&caller::<LeadId>(&context)?.0), &a.feature).await))
+    async fn read_thread(&self, LeadId(lead): LeadId, Parameters(a): Parameters<FeatureArgs>) -> Called {
+        Ok(answer(self.0.read_thread(Some(&lead), &a.feature).await))
     }
 
     #[tool(description = "Read the three reviews of a task's commit. It refuses until all three are in.")]
-    async fn read_reviews(&self, Parameters(a): Parameters<TaskArgs>, context: RequestContext<RoleServer>) -> Called {
-        Ok(answer(self.0.read_reviews(&caller::<LeadId>(&context)?.0, &a.feature, &a.task).await))
+    async fn read_reviews(&self, LeadId(lead): LeadId, Parameters(a): Parameters<TaskArgs>) -> Called {
+        Ok(answer(self.0.read_reviews(&lead, &a.feature, &a.task).await))
     }
 
     #[tool(description = "Send a reviewed task back to its coder with the findings to fix.")]
-    async fn request_changes(
-        &self,
-        Parameters(a): Parameters<ChangesArgs>,
-        context: RequestContext<RoleServer>,
-    ) -> Called {
-        let lead = caller::<LeadId>(&context)?.0;
+    async fn request_changes(&self, LeadId(lead): LeadId, Parameters(a): Parameters<ChangesArgs>) -> Called {
         Ok(answer(self.0.request_changes(&lead, &a.feature, &a.task, &a.findings, a.note.as_deref()).await))
     }
 
     #[tool(description = "Ask the person to accept a blocking finding as it is.")]
     async fn waive_finding(
         &self,
+        LeadId(lead): LeadId,
         Parameters(a): Parameters<WaiveArgs>,
         state: RequestState,
         responses: InputResponses,
         context: RequestContext<RoleServer>,
     ) -> Asked {
-        let lead = caller::<LeadId>(&context)?.0;
         let approval = self.0.propose_waive(&lead, &a.feature, &a.task, &a.finding, &a.reason).await;
         self.ask(approval, Reply(state, responses), &context).await
     }
@@ -188,12 +172,13 @@ impl LeadTools {
     )]
     async fn merge(
         &self,
+        LeadId(lead): LeadId,
         Parameters(a): Parameters<TaskArgs>,
         state: RequestState,
         responses: InputResponses,
         context: RequestContext<RoleServer>,
     ) -> Asked {
-        let approval = self.0.propose_merge(&caller::<LeadId>(&context)?.0, &a.feature, &a.task).await;
+        let approval = self.0.propose_merge(&lead, &a.feature, &a.task).await;
         self.ask(approval, Reply(state, responses), &context).await
     }
 }
@@ -219,13 +204,13 @@ impl LeadTools {
             match reply.filter(|_| state.0.as_ref() == Some(&approval.nonce)) {
                 Some(reply) => decision(reply),
                 None => {
-                    let ask = InputRequest::Elicitation(ElicitRequest::new(form(&approval.question)?));
+                    let ask = InputRequest::Elicitation(ElicitRequest::new(form(&approval.question)));
                     let requests = InputRequests::from([(DECISION.to_string(), ask)]);
                     return Ok(InputRequiredResult::new(Some(requests), Some(approval.nonce)).into());
                 }
             }
         } else {
-            match context.peer.create_elicitation_with_timeout(form(&approval.question)?, Some(ASK_LIMIT)).await {
+            match context.peer.create_elicitation_with_timeout(form(&approval.question), Some(ASK_LIMIT)).await {
                 Ok(reply) => decision(&serde_json::to_value(reply).unwrap_or_default()),
                 Err(e) => {
                     tracing::warn!("the chat couldn't ask: {e}");

@@ -3,12 +3,12 @@ use std::time::Duration;
 
 use coordinator_mcp::model::Provider;
 use coordinator_mcp::runner::termic::TermicRunner;
-use coordinator_mcp::runner::{AgentRunner, Place, StartSpec, WaitOutcome};
+use coordinator_mcp::runner::{AgentRunner, McpAccess, Place, StartSpec, WaitOutcome};
 
 use crate::support::{fake_termic, repo};
 
 fn runner(dir: &Path) -> TermicRunner {
-    TermicRunner::new(fake_termic()).with_env("FAKE_TERMIC_DIR", dir.join("termic"))
+    TermicRunner::new(fake_termic(), dir.join("agents")).with_env("FAKE_TERMIC_DIR", dir.join("termic"))
 }
 
 fn spec(repo: &Path) -> StartSpec {
@@ -29,7 +29,10 @@ async fn an_agent_is_started_messaged_waited_for_and_stopped() {
     let dir = tempfile::tempdir().unwrap();
     let repo = repo(dir.path());
     let r = runner(dir.path());
-    let a = r.start(&spec(&repo)).await.unwrap();
+    let mcp = McpAccess { url: "http://127.0.0.1:1/agent".into(), token: "t0ken".into() };
+    let a = r.start(&StartSpec { mcp: Some(mcp), ..spec(&repo) }).await.unwrap();
+    let token_file = dir.path().join("agents/f1-api.json");
+    assert!(std::fs::read_to_string(&token_file).unwrap().contains("t0ken"));
     assert!(a.path.join("README.md").exists());
     let saved = std::fs::read_to_string(dir.path().join(format!("termic/{}.task.json", a.id))).unwrap();
     assert!(saved.contains("Do \\\"it\\\"\\nplease"), "{saved}");
@@ -47,8 +50,9 @@ async fn an_agent_is_started_messaged_waited_for_and_stopped() {
     let inbox = std::fs::read_to_string(dir.path().join(format!("termic/{}.inbox", a.id))).unwrap();
     assert!(inbox.contains("- a note\\nwith two lines"), "{inbox}");
 
-    r.stop(&a.id).await.unwrap();
+    r.stop(&a).await.unwrap();
     assert!(!a.path.exists());
+    assert!(!token_file.exists(), "its token goes with it");
 }
 
 #[tokio::test]

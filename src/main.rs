@@ -83,7 +83,8 @@ async fn serve(home: PathBuf, config: Config) -> Result<()> {
         .await
         .with_context(|| format!("can't listen on {}", config.listen))?;
     tracing::info!("listening on {}, with Board at {}", config.url(), board.url());
-    let coordinator = Coordinator::new(home.clone(), config, store, board, Arc::new(TermicRunner::new(command)));
+    let runner = Arc::new(TermicRunner::new(command, home.join("agents")));
+    let coordinator = Coordinator::new(home.clone(), config, store, board, runner);
     let router = server::router(coordinator.clone(), &home)?;
     let mut killed = signal(SignalKind::terminate())?;
     tokio::select! {
