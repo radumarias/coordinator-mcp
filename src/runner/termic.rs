@@ -29,6 +29,8 @@ const NOT_DELIVERED: i32 = 9;
 
 /// How long any command but `wait` may take. Making a worktree can run a project's setup.
 const COMMAND_LIMIT: Duration = Duration::from_secs(300);
+/// How long a panel may take to end.
+const LET_GO: Duration = Duration::from_secs(5);
 
 #[derive(Clone)]
 pub struct TermicRunner {
@@ -348,6 +350,9 @@ impl AgentRunner for TermicRunner {
             tokio::select! {
                 changed = lists.changed() => {
                     if changed.is_err() {
+                        // It ends by itself, once it has passed on the last list.
+                        drop(pipe);
+                        let _ = tokio::time::timeout(LET_GO, child.wait()).await;
                         return Ok(PanelEnd::LetGo);
                     }
                     let list = serde_json::to_string(&*lists.borrow_and_update())? + "\n";

@@ -1,5 +1,5 @@
 use coordinator_mcp::model::{Action, AgentRef, Approval, Feature, FeatureState, Lead, Phase, Provider, State};
-use coordinator_mcp::panel::{Item, Panel, view};
+use coordinator_mcp::panel::{Item, Panel, REJECT, view};
 
 use crate::plan::{draft, task};
 use crate::rounds::{C1, approve, block};
@@ -191,4 +191,6 @@ fn a_text_too_long_for_termic_is_cut_and_says_so() {
     let text = &section(&p, "Needs you")[0].text;
     assert!(text.chars().count() <= 4000);
     assert!(text.ends_with("The rest is in the lead's chat"), "{text}");
+    let buttons = &section(&p, "Needs you")[0].buttons;
+    assert_eq!(buttons.iter().map(|b| b.id.as_str()).collect::<Vec<_>>(), [REJECT], "no yes to words nobody saw");
 }

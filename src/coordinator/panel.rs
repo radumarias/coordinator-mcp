@@ -9,7 +9,7 @@ use tokio::task::JoinSet;
 
 use super::Coordinator;
 use crate::model::State;
-use crate::panel::{APPROVE, Panel, REJECT, questions, view};
+use crate::panel::{APPROVE, Panel, REJECT, nothing, questions, view};
 use crate::runner::{PanelEnd, Press};
 
 /// How long to wait before a Termic without panels is asked again. It may have been updated.
@@ -61,14 +61,14 @@ impl Coordinator {
     async fn show_panel(self: &Arc<Self>, lead: &str, agent: &str) -> Result<PanelEnd> {
         let mut note = None;
         let mut changes = self.store.changes();
-        let (lists, shown) = watch::channel(self.panel(lead, None).await);
+        let (lists, shown) = watch::channel(self.panel(lead, &mut note).await);
         let (pressed, mut presses) = mpsc::channel(8);
         let mut session = std::pin::pin!(self.runner.panel(agent, shown, pressed));
         // Each on its own, because a merge takes a while.
         let mut answers = JoinSet::new();
         let end = loop {
             tokio::select! {
-                end = &mut session => break end,
+                end = &mut session => break Some(end),
                 Some(press) = presses.recv() => {
                     let (this, lead) = (self.clone(), lead.to_string());
                     answers.spawn(async move { this.pressed(&lead, press).await });
@@ -82,13 +82,13 @@ impl Coordinator {
                         }
                     };
                     // Even if it is the same, because that frees the buttons.
-                    lists.send_replace(self.panel(lead, note.as_ref()).await);
+                    lists.send_replace(self.panel(lead, &mut note).await);
                 }
                 _ = changes.changed() => {
                     if self.lead_agent(lead).await.as_deref() != Some(agent) {
-                        break Ok(PanelEnd::LetGo);
+                        break None;
                     }
-                    let now = self.panel(lead, note.as_ref()).await;
+                    let now = self.panel(lead, &mut note).await;
                     if *lists.borrow() != now {
                         lists.send_replace(now);
                     }
@@ -97,16 +97,22 @@ impl Coordinator {
         };
         // What the person approved is still done.
         answers.detach_all();
-        end
+        if let Some(end) = end {
+            return end;
+        }
+        // What it showed would stay in Termic, and list the same agents as the next lead's.
+        lists.send_replace(nothing());
+        drop(lists);
+        session.await
     }
 
-    /// What the panel should show now. A note about questions that are gone isn't shown.
-    async fn panel(&self, lead: &str, note: Option<&Note>) -> Panel {
+    /// What the panel should show now. Drops a note about questions that are gone.
+    async fn panel(&self, lead: &str, note: &mut Option<Note>) -> Panel {
         let trouble = self.board_trouble();
         self.store
             .read(|s| {
-                let note = note.filter(|n| n.questions == versions(s, lead));
-                view(s, lead, trouble, note.map(|n| n.text.clone()))
+                note.take_if(|n| n.questions != versions(s, lead));
+                view(s, lead, trouble, note.as_ref().map(|n| n.text.clone()))
             })
             .await
     }

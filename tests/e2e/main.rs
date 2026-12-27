@@ -1192,6 +1192,27 @@ async fn what_the_person_approved_and_did_not_work_is_said_in_the_panel() {
     let p = chat.panel("the reason", |p| p["note"].is_string()).await;
     assert!(p["note"].as_str().unwrap().contains("uncommitted"), "{p}");
     assert!(!w.main_has("a.rs"));
+    // Asked again, and answered elsewhere: the old reason isn't news any more.
+    std::fs::remove_file(agent.path().join("sneaky.rs")).unwrap();
+    lead.call("merge", json!({"feature": f, "task": "api"})).await.unwrap();
+    chat.asked("Merge api").await;
+    assert_eq!(w.approve(&w.questions().await[0], None).await, 200);
+    let p = chat.panel("the merge", |p| p.to_string().contains("Merged as")).await;
+    assert!(p["note"].is_null(), "{p}");
+}
+
+#[tokio::test]
+async fn a_new_lead_takes_the_panel_over() {
+    let w = World::new().await;
+    let lead = w.lead(Person::Approves, Protocol::Current).await;
+    let old = w.agent("coord-lead").await;
+    w.started(&lead, &[("api", &[])]).await;
+    let listed = |p: &serde_json::Value| p.to_string().contains("Retry uploads");
+    old.panel("the plan", listed).await;
+    old.is_archived();
+    assert!(w.coord(&["lead", "--repo", w.repo.to_str().unwrap()]).status.success());
+    old.panel("nothing, because it would list the same agents", |p| p["sections"] == json!([])).await;
+    w.agent("coord-lead").await.panel("the plan", listed).await;
 }
 
 #[tokio::test]

@@ -176,8 +176,11 @@ async fn a_panel_takes_lists_and_gives_presses_until_it_is_let_go() {
         .unwrap();
     let press = presses.recv().await.unwrap();
     assert_eq!(press, Press { item: "q1".into(), version: "n".into(), button: "approve".into() });
+    lists.send(titled("last")).unwrap();
     drop(lists);
     assert_eq!(session.await.unwrap().unwrap(), PanelEnd::LetGo);
+    let left = std::fs::read_to_string(termic.join(format!("{}.panel", a.id))).unwrap();
+    assert!(left.contains("last"), "Termic heard the last one: {left}");
 }
 
 #[tokio::test]

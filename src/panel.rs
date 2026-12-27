@@ -8,6 +8,7 @@ use crate::model::{Action, Approval, Feature, FeatureState, Phase, Provider, Rev
 pub const APPROVE: &str = "approve";
 pub const REJECT: &str = "reject";
 
+const TITLE: &str = "Coordinator";
 /// How much text Termic takes in one place.
 const MAX_TEXT: usize = 4000;
 const CUT: &str = "…\n\nThe rest is in the lead's chat";
@@ -61,6 +62,11 @@ pub struct Agent {
     pub locked: bool,
 }
 
+/// Takes the panel away.
+pub fn nothing() -> Panel {
+    Panel { title: TITLE.into(), ..Panel::default() }
+}
+
 /// What one lead's panel shows. `note` is why the last press did nothing.
 pub fn view(s: &State, lead: &str, board_trouble: Option<String>, note: Option<String>) -> Panel {
     let section = |title: &str, items| Section { title: title.into(), items };
@@ -81,7 +87,7 @@ pub fn view(s: &State, lead: &str, board_trouble: Option<String>, note: Option<S
     }
     let mut note = note;
     note.as_mut().map(cut);
-    Panel { title: "Coordinator".into(), note, sections }
+    Panel { title: TITLE.into(), note, sections }
 }
 
 /// The lead's questions.
@@ -101,6 +107,11 @@ fn cut(text: &mut String) {
 
 fn question(s: &State, a: &Approval) -> Item {
     let button = |id: &str, label: &str| Button { id: id.into(), label: label.into() };
+    let mut buttons = vec![button(APPROVE, "Approve"), button(REJECT, "Not yet")];
+    // A yes counts only for words the person could read, and these are cut.
+    if a.question.chars().count() > MAX_TEXT {
+        buttons.remove(0);
+    }
     // Whose work the question is about.
     let task = match &a.action {
         Action::Start { .. } => None,
@@ -112,7 +123,7 @@ fn question(s: &State, a: &Approval) -> Item {
         id: format!("q{}", a.id),
         version: a.nonce.clone(),
         text: a.question.clone(),
-        buttons: vec![button(APPROVE, "Approve"), button(REJECT, "Not yet")],
+        buttons,
         tasks: task.map(coder).into_iter().collect(),
         ..Item::default()
     }
