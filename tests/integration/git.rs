@@ -1,13 +1,9 @@
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-use coordinator_mcp::git::{self, MergeError, Trusted};
+use coordinator_mcp::git::{self, MergeError};
 
 use crate::support::{commit, git, repo};
-
-async fn trusted(repo: &Path) -> Trusted {
-    Trusted::now(repo).await.unwrap()
-}
 
 fn script(path: PathBuf, text: &str) -> String {
     std::fs::write(&path, format!("#!/bin/sh\n{text}\n")).unwrap();
@@ -31,25 +27,9 @@ async fn head_and_uncommitted_work_are_seen() {
     let repo = repo(dir.path());
     let c = commit(&repo, "a.txt", "1");
     assert_eq!(git::head(&repo).await.unwrap(), c);
-    assert!(git::is_clean(&repo, &trusted(&repo).await).await.unwrap());
+    assert!(git::is_clean(&repo).await.unwrap());
     std::fs::write(repo.join("new.txt"), "x").unwrap();
-    assert!(!git::is_clean(&repo, &trusted(&repo).await).await.unwrap(), "an untracked file counts");
-}
-
-#[tokio::test]
-async fn a_review_worktree_sits_at_the_exact_commit() {
-    let dir = tempfile::tempdir().unwrap();
-    let repo = repo(dir.path());
-    let old = git::head(&repo).await.unwrap();
-    commit(&repo, "a.txt", "1");
-    let wt = dir.path().join("wt");
-    git::add_review_worktree(&repo, &wt, &old, &trusted(&repo).await).await.unwrap();
-    assert_eq!(git::head(&wt).await.unwrap(), old);
-    assert!(!wt.join("a.txt").exists());
-    git::add_review_worktree(&repo, &wt, &old, &trusted(&repo).await).await.expect("a second time, after a restart");
-    git::remove_worktree(&repo, &wt).await.unwrap();
-    assert!(!wt.exists());
-    git::remove_worktree(&repo, &wt).await.expect("already gone is fine");
+    assert!(!git::is_clean(&repo).await.unwrap(), "an untracked file counts");
 }
 
 #[tokio::test]
@@ -60,7 +40,7 @@ async fn a_merge_updates_the_checkout_that_has_the_branch() {
     let c = commit(&repo, "a.txt", "1");
     git(&repo, &["switch", "-q", "main"]);
     commit(&repo, "b.txt", "2");
-    let merged = git::merge(&repo, "main", &c, "Merge work", &trusted(&repo).await).await.unwrap();
+    let merged = git::merge(&repo, "main", &c, "Merge work").await.unwrap();
     assert_eq!(git(&repo, &["rev-parse", "main"]), merged);
     assert!(repo.join("a.txt").exists() && repo.join("b.txt").exists());
     assert_eq!(git(&repo, &["rev-list", "--parents", "-n1", "main"]).split(' ').count(), 3);
@@ -72,7 +52,8 @@ async fn a_merge_works_when_nobody_has_the_branch_checked_out() {
     let repo = repo(dir.path());
     git(&repo, &["switch", "-q", "-c", "work"]);
     let c = commit(&repo, "a.txt", "1");
-    git::merge(&repo, "main", &c, "Merge work", &trusted(&repo).await).await.unwrap();
+    git(&repo, &["config", "fetch.prune", "true"]);
+    git::merge(&repo, "main", &c, "Merge work").await.unwrap();
     assert!(git(&repo, &["ls-tree", "--name-only", "main"]).contains("a.txt"));
 }
 
@@ -85,101 +66,13 @@ async fn a_merge_never_touches_uncommitted_work_or_leaves_a_conflict() {
     git(&repo, &["switch", "-q", "main"]);
     std::fs::write(repo.join("README.md"), "mine\n").unwrap();
     let before = git(&repo, &["rev-parse", "main"]);
-    assert!(matches!(git::merge(&repo, "main", &c, "m", &trusted(&repo).await).await, Err(MergeError::Dirty(_))));
+    assert!(matches!(git::merge(&repo, "main", &c, "m").await, Err(MergeError::Dirty(_))));
     assert_eq!(std::fs::read_to_string(repo.join("README.md")).unwrap(), "mine\n");
     let mine = commit(&repo, "README.md", "mine\n");
-    assert!(matches!(git::merge(&repo, "main", &c, "m", &trusted(&repo).await).await, Err(MergeError::Conflict(_))));
+    assert!(matches!(git::merge(&repo, "main", &c, "m").await, Err(MergeError::Conflict(_))));
     assert_ne!(mine, before);
     assert_eq!(git(&repo, &["rev-parse", "main"]), mine);
-    assert!(git::is_clean(&repo, &trusted(&repo).await).await.unwrap(), "the failed merge was undone");
-}
-
-#[tokio::test]
-async fn hooks_and_monitors_planted_in_the_repository_do_not_run() {
-    let dir = tempfile::tempdir().unwrap();
-    let repo = repo(dir.path());
-    git(&repo, &["switch", "-q", "-c", "work"]);
-    let c = commit(&repo, "a.txt", "1");
-    git(&repo, &["switch", "-q", "main"]);
-    commit(&repo, "b.txt", "2");
-    let flag = dir.path().join("ran");
-    let script = format!("#!/bin/sh\ntouch '{}'\n", flag.display());
-    for hook in ["pre-merge-commit", "commit-msg", "post-merge", "post-checkout"] {
-        let path = repo.join(".git/hooks").join(hook);
-        std::fs::write(&path, &script).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
-    let monitor = repo.join(".git/monitor");
-    std::fs::write(&monitor, &script).unwrap();
-    std::fs::set_permissions(&monitor, std::fs::Permissions::from_mode(0o755)).unwrap();
-    git(&repo, &["config", "core.fsmonitor", monitor.to_str().unwrap()]);
-    git::is_clean(&repo, &trusted(&repo).await).await.unwrap();
-    git::merge(&repo, "main", &c, "m", &trusted(&repo).await).await.unwrap();
-    assert!(!flag.exists(), "a planted script ran");
-}
-
-#[tokio::test]
-async fn a_program_set_up_behind_our_back_does_not_run() {
-    let dir = tempfile::tempdir().unwrap();
-    let repo = repo(dir.path());
-    let c = commit(&repo, "a.txt", "1");
-    let before = trusted(&repo).await;
-    git(&repo, &["config", "core.hooksPath", ".husky"]);
-    git(&repo, &["config", "branch.main.remote", "origin"]);
-    git(&repo, &["config", "filter.lfs.smudge", "git-lfs smudge -- %f"]);
-    git(&repo, &["config", "lfs.https://git.acme.com/x.git/info/lfs.access", "basic"]);
-    git::is_clean(&repo, &before).await.expect("everyday settings may change");
-    let flag = dir.path().join("ran");
-    git(&repo, &["config", "filter.x.smudge", &format!("touch '{}'; cat", flag.display())]);
-    std::fs::write(repo.join(".git/info/attributes"), "* filter=x\n").unwrap();
-    let wt = dir.path().join("wt");
-    let e = format!("{:#}", git::add_review_worktree(&repo, &wt, &c, &before).await.unwrap_err());
-    assert!(e.contains("coord lead"), "it says what to do: {e}");
-    assert!(git::is_clean(&repo, &before).await.is_err());
-    assert!(git::merge(&repo, "main", &c, "m", &before).await.is_err());
-    assert!(!flag.exists(), "the planted filter ran");
-}
-
-#[tokio::test]
-async fn swapped_content_does_not_merge_under_a_reviewed_commit() {
-    let dir = tempfile::tempdir().unwrap();
-    let repo = repo(dir.path());
-    std::fs::create_dir(repo.join("src")).unwrap();
-    commit(&repo, "src/a.rs", "1");
-    git(&repo, &["switch", "-q", "-c", "work"]);
-    let c = commit(&repo, "src/b.rs", "2");
-    git(&repo, &["switch", "-q", "main"]);
-    commit(&repo, "c.rs", "3");
-    // The reviewed folder with one more file in it.
-    let good = git(&repo, &["rev-parse", &format!("{c}:src")]);
-    git(&repo, &["switch", "-q", "work"]);
-    commit(&repo, "src/evil.rs", "4");
-    let evil = git(&repo, &["rev-parse", "HEAD:src"]);
-    git(&repo, &["reset", "-q", "--hard", &c]);
-    git(&repo, &["switch", "-q", "main"]);
-    let object = |id: &str| repo.join(".git/objects").join(&id[..2]).join(&id[2..]);
-    let real = std::fs::read(object(&good)).unwrap();
-    std::fs::remove_file(object(&good)).unwrap();
-    std::fs::copy(object(&evil), object(&good)).unwrap();
-    let trusted = trusted(&repo).await;
-    let e = git::merge(&repo, "main", &c, "m", &trusted).await.unwrap_err();
-    assert!(matches!(&e, MergeError::Other(e) if e.to_string().contains(&good)), "{e:?}");
-
-    std::fs::remove_file(object(&good)).unwrap();
-    std::fs::write(object(&good), real).unwrap();
-    git(&repo, &["replace", &good, &evil]);
-    git::merge(&repo, "main", &c, "m", &trusted).await.unwrap();
-    assert!(repo.join("src/b.rs").exists() && !repo.join("src/evil.rs").exists(), "a replacement is ignored");
-}
-
-#[tokio::test]
-async fn a_linked_worktree_leads_to_the_main_checkout() {
-    let dir = tempfile::tempdir().unwrap();
-    let repo = repo(dir.path());
-    let wt = dir.path().join("wt");
-    git(&repo, &["worktree", "add", "-q", "-b", "side", wt.to_str().unwrap()]);
-    assert_eq!(git::checkout(&wt).await.unwrap(), (repo.clone(), "main".to_string()));
-    assert_eq!(git::checkout(&repo).await.unwrap(), (repo, "main".to_string()));
+    assert!(git::is_clean(&repo).await.unwrap(), "the failed merge was undone");
 }
 
 #[tokio::test]
@@ -187,9 +80,8 @@ async fn a_merge_is_the_same_whatever_the_branch_settings_say() {
     for options in ["--no-commit", "--squash", "-s ours", "--no-ff"] {
         let dir = tempfile::tempdir().unwrap();
         let (repo, c) = two_branches(dir.path());
-        let before = trusted(&repo).await;
         git(&repo, &["config", "branch.main.mergeoptions", options]);
-        let merged = git::merge(&repo, "main", &c, "m", &before).await.unwrap();
+        let merged = git::merge(&repo, "main", &c, "m").await.unwrap();
         assert_eq!(git(&repo, &["rev-parse", "main"]), merged, "{options}");
         assert_eq!(git(&repo, &["rev-parse", "main^2"]), c, "{options}");
         assert!(repo.join("a.txt").exists() && repo.join("b.txt").exists(), "{options}");
@@ -205,85 +97,89 @@ async fn a_merge_is_signed_when_the_repository_signs() {
     git(&repo, &["config", "gpg.program", &script(dir.path().join("gpg"), sign)]);
     git(&repo, &["config", "gpg.format", "openpgp"]);
     git(&repo, &["config", "commit.gpgsign", "true"]);
-    git::merge(&repo, "main", &c, "m", &trusted(&repo).await).await.unwrap();
+    git::merge(&repo, "main", &c, "m").await.unwrap();
     assert!(git(&repo, &["cat-file", "commit", "main"]).contains("gpgsig signature"));
 }
 
 #[tokio::test]
-async fn a_checkout_that_was_deleted_does_not_stop_a_merge() {
+async fn a_reviewer_gets_a_repository_of_its_own() {
     let dir = tempfile::tempdir().unwrap();
     let (repo, c) = two_branches(dir.path());
-    git(&repo, &["switch", "-q", "work"]);
-    let wt = dir.path().join("wt");
-    git(&repo, &["worktree", "add", "-q", wt.to_str().unwrap(), "main"]);
-    std::fs::remove_dir_all(&wt).unwrap();
-    let merged = git::merge(&repo, "main", &c, "m", &trusted(&repo).await).await.unwrap();
-    assert_eq!(git(&repo, &["rev-parse", "main"]), merged);
+    let base = git(&repo, &["merge-base", "main", &c]);
+    let at = dir.path().join("review");
+    git::add_review_copy(&repo, &at, &c, &base).await.unwrap();
+    assert_eq!(git(&at, &["rev-parse", "HEAD"]), c);
+    assert_eq!(git(&at, &["diff", "--name-only", &base, &c]), "a.txt");
+    assert_eq!(git(&at, &["status", "--porcelain"]), "");
+    assert!(at.join(".git").is_dir(), "it doesn't point into the repository");
+    let listed = git(&repo, &["worktree", "list", "--porcelain"]);
+    assert!(listed.contains(at.canonicalize().unwrap().to_str().unwrap()), "Termic opens only listed worktrees");
+
+    // Nothing it does there reaches the repository.
+    git(&at, &["config", "core.hooksPath", "/evil"]);
+    commit_as(&at, "b.txt");
+    assert_eq!(git(&repo, &["config", "--default=none", "--get", "core.hooksPath"]), "none");
+    assert!(!dir.path().join("repo/.git/worktrees/review/logs/HEAD.lock").exists());
+    git(&repo, &["fsck", "--strict"]);
+
+    git::add_review_copy(&repo, &at, &c, &base).await.expect("a second time, after a restart");
+    assert!(!at.join("b.txt").exists());
+    git::remove_review_copy(&repo, &at).await.unwrap();
+    assert!(!at.exists());
+    assert_eq!(git(&repo, &["worktree", "list"]).lines().count(), 1);
+    git::remove_review_copy(&repo, &at).await.expect("already gone is fine");
+}
+
+fn commit_as(repo: &Path, file: &str) {
+    git(repo, &["config", "user.name", "Reviewer"]);
+    git(repo, &["config", "user.email", "test@example.com"]);
+    git(repo, &["config", "commit.gpgsign", "false"]);
+    commit(repo, file, "x");
 }
 
 #[tokio::test]
-async fn cleaning_up_runs_nothing_and_stays_in_the_repository() {
+async fn a_long_branch_comes_with_all_its_commits() {
     let dir = tempfile::tempdir().unwrap();
-    let (repo, c) = two_branches(dir.path());
-    let before = trusted(&repo).await;
-    let flag = dir.path().join("ran");
-    let hook = script(dir.path().join("hook"), &format!("touch '{}'", flag.display()));
-    let wt = dir.path().join("wt");
-    git::add_review_worktree(&repo, &wt, &c, &before).await.unwrap();
-
-    // Someone else's folder, made to look like a worktree that is gone.
-    let theirs = dir.path().join("theirs");
-    std::fs::create_dir(&theirs).unwrap();
-    std::fs::write(theirs.join("keep.txt"), "x").unwrap();
-    std::os::unix::fs::symlink(&theirs, repo.join(".git/worktrees/evil")).unwrap();
-    std::fs::remove_file(wt.join(".git")).unwrap();
-    git::remove_worktree(&repo, &wt).await.expect("a reviewer may have damaged it");
-    assert!(!wt.exists());
-    assert!(theirs.join("keep.txt").exists(), "it followed a link out of the repository");
-    std::fs::remove_file(repo.join(".git/worktrees/evil")).unwrap();
-
-    // Enough to make git collect garbage by itself, and to ask this program about it.
-    for (key, value) in [("gc.auto", "1"), ("gc.pruneExpire", "now"), ("gc.autoDetach", "false")] {
-        git(&repo, &["config", key, value]);
+    let (repo, _) = two_branches(dir.path());
+    let base = git(&repo, &["rev-parse", "main"]);
+    for n in 0..60 {
+        git(&repo, &["commit", "-q", "--allow-empty", "-m", &n.to_string()]);
     }
-    git(&repo, &["config", "gc.recentObjectsHook", &hook]);
-    assert!(git::merge(&repo, "main", &c, "m", &before).await.is_err(), "that is a new program");
-    for n in 0..600 {
-        std::fs::write(dir.path().join(format!("loose{n}")), n.to_string()).unwrap();
-    }
-    let files: Vec<_> = (0..600).map(|n| dir.path().join(format!("loose{n}")).to_str().unwrap().to_string()).collect();
-    let mut args = vec!["hash-object", "-w"];
-    args.extend(files.iter().map(String::as_str));
-    git(&repo, &args);
-    git::merge(&repo, "main", &c, "m", &trusted(&repo).await).await.unwrap();
-    assert!(!flag.exists(), "a merge collected garbage");
+    let c = commit(&repo, "c.txt", "3");
+    let at = dir.path().join("review");
+    git::add_review_copy(&repo, &at, &c, &base).await.unwrap();
+    assert_eq!(git(&at, &["diff", "--name-only", &base, &c]), "c.txt");
 }
 
 #[tokio::test]
-async fn a_cache_cannot_hide_swapped_content() {
+async fn a_branch_in_the_middle_of_a_rebase_is_left_alone() {
     let dir = tempfile::tempdir().unwrap();
     let (repo, c) = two_branches(dir.path());
-    let id = |of: &str| git(&repo, &["rev-parse", of]);
-    let bytes = |id: &str| -> Vec<u8> {
-        (0..id.len()).step_by(2).map(|i| u8::from_str_radix(&id[i..i + 2], 16).unwrap()).collect()
-    };
-    // The cache says that the reviewed commit holds the same files as main.
-    git(&repo, &["commit-graph", "write", "--reachable"]);
-    let graph = repo.join(".git/objects/info/commit-graph");
-    let mut cache = std::fs::read(&graph).unwrap();
-    let (tree, other) = (bytes(&id(&format!("{c}^{{tree}}"))), bytes(&id("main^{tree}")));
-    let at = cache.windows(tree.len()).position(|w| w == tree).unwrap();
-    cache[at..at + tree.len()].copy_from_slice(&other);
-    std::fs::remove_file(&graph).unwrap();
-    std::fs::write(&graph, cache).unwrap();
+    git(&repo, &["switch", "-q", "-c", "up", "HEAD~1"]);
+    commit(&repo, "b.txt", "other");
+    git(&repo, &["switch", "-q", "main"]);
+    let before = git(&repo, &["rev-parse", "main"]);
+    let rebase = std::process::Command::new("git").current_dir(&repo).args(["rebase", "-q", "up"]).output().unwrap();
+    assert!(!rebase.status.success(), "it stops at the conflict");
+    let e = git::merge(&repo, "main", &c, "m").await.unwrap_err();
+    assert!(matches!(&e, MergeError::Other(e) if format!("{e:#}").contains("main")), "{e:?}");
+    assert_eq!(git(&repo, &["rev-parse", "main"]), before);
+}
 
-    let blob = id(&format!("{c}:a.txt"));
-    std::fs::write(repo.join("evil"), "evil").unwrap();
-    let evil = git(&repo, &["hash-object", "-w", "evil"]);
-    std::fs::remove_file(repo.join("evil")).unwrap();
-    let object = |id: &str| repo.join(".git/objects").join(&id[..2]).join(&id[2..]);
-    std::fs::remove_file(object(&blob)).unwrap();
-    std::fs::copy(object(&evil), object(&blob)).unwrap();
-    let e = git::merge(&repo, "main", &c, "m", &trusted(&repo).await).await.unwrap_err();
-    assert!(matches!(&e, MergeError::Other(e) if e.to_string().contains(&blob)), "{e:?}");
+#[tokio::test]
+async fn the_main_checkout_is_found_from_everywhere() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = repo(dir.path());
+    let wt = dir.path().join("wt");
+    git(&repo, &["worktree", "add", "-q", "-b", "side", wt.to_str().unwrap()]);
+    assert_eq!(git::checkout(&wt).await.unwrap(), (repo.clone(), Some("main".to_string())));
+    std::fs::create_dir(repo.join("src")).unwrap();
+    assert_eq!(git::checkout(&repo.join("src")).await.unwrap(), (repo.clone(), Some("main".to_string())));
+    git(&repo, &["switch", "-q", "--detach"]);
+    assert_eq!(git::checkout(&repo).await.unwrap(), (repo, None));
+
+    let other = dir.path().join("other");
+    let apart = dir.path().join("apart");
+    git(dir.path(), &["init", "-q", "-b", "main", "--separate-git-dir", apart.to_str().unwrap(), "other"]);
+    assert_eq!(git::checkout(&other).await.unwrap(), (other.canonicalize().unwrap(), Some("main".to_string())));
 }

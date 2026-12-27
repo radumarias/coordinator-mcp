@@ -85,3 +85,27 @@ async fn termic_not_running_is_said_plainly() {
     assert!(err.contains("not running"), "{err}");
     assert!(r.find("f1-api").await.is_err(), "not running is not the same as not found");
 }
+
+#[tokio::test]
+async fn a_reviewer_opens_in_the_folder_that_was_prepared() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = repo(dir.path());
+    let r = runner(dir.path());
+    r.start(&StartSpec { name: "lead".into(), place: Place::MainCheckout, ..spec(&repo) }).await.unwrap();
+    let c = coordinator_mcp::git::head(&repo).await.unwrap();
+    let path = repo.parent().unwrap().join("review");
+    coordinator_mcp::git::add_review_copy(&repo, &path, &c, &c).await.unwrap();
+    let review = StartSpec { place: Place::Existing { path: path.clone() }, sandboxed: true, ..spec(&repo) };
+    let a = r.start(&review).await.unwrap();
+    assert_eq!(a.path, path);
+    r.stop(&a).await.unwrap();
+    assert!(!path.exists());
+
+    if r.isolates() {
+        coordinator_mcp::git::add_review_copy(&repo, &path, &c, &c).await.unwrap();
+        std::fs::write(dir.path().join("termic/docker-by-default"), "").unwrap();
+        let err = format!("{:#}", r.start(&review).await.unwrap_err());
+        assert!(err.contains("Docker"), "{err}");
+        assert!(r.find("f1-api").await.unwrap().is_none(), "it doesn't stay open");
+    }
+}

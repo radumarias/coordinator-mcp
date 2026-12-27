@@ -2,7 +2,7 @@
 
 use super::{Coordinator, now};
 use crate::board::{BoardError, Claim, LEASE, NewTask};
-use crate::model::{BoardOp, HeldClaim, QueuedOp};
+use crate::model::{BoardOp, HeldClaim, LEAD, QueuedOp};
 
 /// What a change taught us about Board.
 enum Learned {
@@ -79,7 +79,7 @@ impl Coordinator {
         let b = &self.board;
         match op {
             BoardOp::Thread { key, channel, text } => {
-                Ok(Learned::Id(key, b.start_thread(op_id, &channel, super::LEAD, &text).await?))
+                Ok(Learned::Id(key, b.start_thread(op_id, &channel, LEAD, &text).await?))
             }
             BoardOp::Say { thread, who, to, text } => {
                 let thread = self.board_id(&thread).await?;
@@ -145,36 +145,6 @@ impl Coordinator {
 
     async fn held(&self, key: &str) -> Option<Claim> {
         self.store.read(|s| s.claims.get(key).map(|h| h.claim.clone())).await
-    }
-
-    /// Shows on Board that an agent is about to start on a task.
-    pub(super) async fn take_task(&self, key: &str, who: &str) -> anyhow::Result<()> {
-        if self.held(key).await.is_some() {
-            // From an earlier attempt to start it.
-            return Ok(());
-        }
-        let taken = match self.board_id(key).await {
-            Ok(id) => self.board.claim(&id, who).await,
-            Err(e) => Err(e),
-        };
-        match taken {
-            Ok(claim) => {
-                let held = HeldClaim { who: who.into(), claim, renewed: now() };
-                self.store
-                    .update(|s| {
-                        s.claims.insert(key.into(), held);
-                        Ok(())
-                    })
-                    .await
-            }
-            Err(e @ BoardError::Refused { .. }) => {
-                // The plan says it is this agent's turn, so somebody changed the task by hand, or an
-                // earlier claim got lost in a crash.
-                tracing::warn!("Board won't show that {who} works on {key}: {e}");
-                Ok(())
-            }
-            Err(e) => Err(e.into()),
-        }
     }
 
     pub(super) async fn renew_claims(&self) -> anyhow::Result<()> {

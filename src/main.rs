@@ -15,7 +15,7 @@ use coordinator_mcp::store::Store;
 use coordinator_mcp::text::plain;
 use serde_json::Value;
 use tokio::process::{Child, Command};
-use tokio::signal::unix::{SignalKind, signal};
+use tokio::signal::unix::{Signal, SignalKind, signal};
 
 /// The Board release this program is tested with.
 const BOARD_PACKAGE: &str = "@vercel/board@0.88.0";
@@ -76,7 +76,15 @@ async fn main() -> Result<()> {
 async fn serve(home: PathBuf, config: Config) -> Result<()> {
     let store = Store::open(&home)?;
     let board = Board::new(&config.board.url, None);
-    let _board_process = if config.board.start { start_board(&board, &home).await? } else { None };
+    let mut told_to_stop = StopSignals::listen()?;
+    let _board_process = if config.board.start {
+        tokio::select! {
+            started = start_board(&board, &home) => started?,
+            () = told_to_stop.next() => return Ok(()),
+        }
+    } else {
+        None
+    };
     let command = config.termic.command.clone();
     let command =
         command.or_else(|| std::env::var_os("TERMIC_CLI").map(PathBuf::from)).unwrap_or_else(|| "termic".into());
@@ -87,15 +95,33 @@ async fn serve(home: PathBuf, config: Config) -> Result<()> {
     let runner = Arc::new(TermicRunner::new(command, home.join("agents")));
     let coordinator = Coordinator::new(home.clone(), config, store, board, runner);
     let router = server::router(coordinator.clone(), &home)?;
-    let mut killed = signal(SignalKind::terminate())?;
     let result = tokio::select! {
         result = axum::serve(listener, router) => result.context("the server stopped"),
         () = coordinator.clone().run() => Ok(()),
-        _ = tokio::signal::ctrl_c() => Ok(()),
-        _ = killed.recv() => Ok(()),
+        () = told_to_stop.next() => Ok(()),
     };
     coordinator.finish().await;
     result
+}
+
+/// Ctrl-C, a plain kill, and a terminal window that is closed.
+struct StopSignals([Signal; 3]);
+
+impl StopSignals {
+    fn listen() -> Result<StopSignals> {
+        let kinds = [SignalKind::interrupt(), SignalKind::terminate(), SignalKind::hangup()];
+        let [a, b, c] = kinds.map(signal);
+        Ok(StopSignals([a?, b?, c?]))
+    }
+
+    async fn next(&mut self) {
+        let [a, b, c] = &mut self.0;
+        tokio::select! {
+            _ = a.recv() => {}
+            _ = b.recv() => {}
+            _ = c.recv() => {}
+        }
+    }
 }
 
 /// A Board this program started, which stops with it.
@@ -174,7 +200,7 @@ fn print_status(status: &Value) {
         for t in list(&f["tasks"]) {
             println!("  {}: {}", text(&t["key"]), text(&t["phase"]));
             for (reviewer, state) in t["reviews"].as_object().into_iter().flatten() {
-                println!("    {reviewer}: {}", text(state));
+                println!("    {reviewer}: {}", text(&state["state"]));
             }
         }
     }

@@ -209,7 +209,7 @@ impl Board {
     /// What is new for `who` since they last looked.
     pub async fn inbox(&self, who: &str) -> Result<Vec<Message>> {
         let page = self.get("/me/inbox?unread=true&limit=50", Some(who)).await?;
-        let mut news = vec![];
+        let (mut news, mut read) = (vec![], vec![]);
         for item in page["items"].as_array().into_iter().flatten() {
             let id = string(&item["thread"]);
             if let Some(from) = item["unreadFrom"].as_str() {
@@ -221,8 +221,12 @@ impl Board {
                 news.push(m);
             }
             let last = string(&item["last"]["id"]);
-            self.post_json("/me/inbox/read", Some(who), json!({"id": if last.is_empty() { &id } else { &last }}))
-                .await?;
+            read.push(if last.is_empty() { id } else { last });
+        }
+        // Only now, so that a request that fails loses nothing. One that fails here brings the same
+        // messages again.
+        for id in read {
+            let _ = self.post_json("/me/inbox/read", Some(who), json!({"id": id})).await;
         }
         Ok(news)
     }

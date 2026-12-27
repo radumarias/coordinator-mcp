@@ -35,6 +35,7 @@ async fn from_chat_to_merge(protocol: Protocol) {
 
     let reviewer = w.agent("f1-api_r1-codex").await;
     assert_eq!(git(&reviewer.path(), &["rev-parse", "HEAD"]), c);
+    assert!(reviewer.path().join(".git").is_dir(), "its sandbox gives it no way into the repository");
     assert_eq!(reviewer.info["sandbox"], "enforce");
     assert!(reviewer.info["args"].as_array().unwrap().is_empty(), "a reviewer gets no way to reach the coordinator");
     w.all_approve("f1-api", 1, &c, &[]).await;
@@ -392,35 +393,63 @@ async fn every_door_needs_its_own_token() {
     assert!(!state.contains(&lead_token) && !state.contains(&agent_token), "tokens are stored as they are");
 }
 
-#[tokio::test]
-async fn it_starts_a_board_of_its_own_and_stops_it_again() {
-    let dir = tempfile::tempdir().unwrap();
+/// Starts `coord` where `npx` is this script. Returns it and the ports for it and for Board.
+fn coord_with_npx(dir: &std::path::Path, script: &str) -> (std::process::Child, u16, u16) {
     let (listen, board) = (support::free_port(), support::free_port());
-    let home = dir.path().join("coord");
+    let home = dir.join("coord");
     std::fs::create_dir_all(&home).unwrap();
     let config = format!("listen = \"127.0.0.1:{listen}\"\n[board]\nurl = \"http://127.0.0.1:{board}/api/board\"\n");
     std::fs::write(home.join("config.toml"), config).unwrap();
-    // Like the real npx, this runs Board as a grandchild. It takes the copy the tests installed.
-    let bin = dir.path().join("bin");
+    let bin = dir.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
-    let cli = support::root().join("tests/board/node_modules/@vercel/board/dist/cli.mjs");
-    let npx = format!("#!/bin/sh\nshift 2\nnode '{}' \"$@\" &\nwait\n", cli.display());
-    std::fs::write(bin.join("npx"), npx).unwrap();
+    std::fs::write(bin.join("npx"), format!("#!/bin/sh\n{script}\n")).unwrap();
     std::fs::set_permissions(bin.join("npx"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
-    let mut coord = std::process::Command::new(env!("CARGO_BIN_EXE_coord"))
+    let coord = std::process::Command::new(env!("CARGO_BIN_EXE_coord"))
         .arg("serve")
         .env("COORD_HOME", &home)
-        .env("XDG_CONFIG_HOME", dir.path().join("xdg"))
+        .env("XDG_CONFIG_HOME", dir.join("xdg"))
         .env("PATH", format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()))
         .stderr(std::process::Stdio::null())
         .spawn()
         .unwrap();
-    let up = async |port: u16| tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_ok();
-    eventually("the coordinator", async || up(listen).await.then_some(())).await;
-    assert!(up(board).await, "it waits for Board before it listens");
-    assert!(std::process::Command::new("kill").arg(coord.id().to_string()).status().unwrap().success());
-    assert!(coord.wait().unwrap().success(), "a plain kill is a normal way to stop it");
-    eventually("Board to stop", async || (!up(board).await).then_some(())).await;
+    (coord, listen, board)
+}
+
+fn signal(name: &str, pid: &str) -> bool {
+    let mut kill = std::process::Command::new("kill");
+    kill.args([name, pid]).stderr(std::process::Stdio::null()).status().unwrap().success()
+}
+
+#[tokio::test]
+async fn it_starts_a_board_of_its_own_and_stops_it_again() {
+    // Like the real npx, this runs Board as a grandchild. It takes the copy the tests installed.
+    let cli = support::root().join("tests/board/node_modules/@vercel/board/dist/cli.mjs");
+    let npx = format!("shift 2\nnode '{}' \"$@\" &\nwait", cli.display());
+    // A plain kill, and a terminal window that is closed.
+    for how in ["-TERM", "-HUP"] {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut coord, listen, board) = coord_with_npx(dir.path(), &npx);
+        let up = async |port: u16| tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_ok();
+        eventually("the coordinator", async || up(listen).await.then_some(())).await;
+        assert!(up(board).await, "it waits for Board before it listens");
+        assert!(signal(how, &coord.id().to_string()));
+        assert!(coord.wait().unwrap().success(), "{how} is a normal way to stop it");
+        eventually("Board to stop", async || (!up(board).await).then_some(())).await;
+    }
+}
+
+#[tokio::test]
+async fn a_board_that_is_still_starting_is_stopped_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let pid = dir.path().join("pid");
+    let (mut coord, ..) = coord_with_npx(dir.path(), &format!("echo $$ > '{}'\nsleep 60 &\nwait", pid.display()));
+    let npx = eventually("npx", async || {
+        std::fs::read_to_string(&pid).ok().map(|p| p.trim().to_string()).filter(|p| !p.is_empty())
+    })
+    .await;
+    assert!(signal("-INT", &coord.id().to_string()));
+    assert!(coord.wait().unwrap().success());
+    eventually("npx to stop", async || (!signal("-0", &npx)).then_some(())).await;
 }
 
 #[tokio::test]
@@ -645,4 +674,87 @@ async fn text_from_agents_cannot_steer_a_terminal_or_a_question() {
     for text in [asked, status] {
         assert!(!text.chars().any(|c| c.is_control() && c != '\n'), "{text:?}");
     }
+}
+
+#[tokio::test]
+async fn a_new_lead_merges_into_the_branch_that_is_checked_out() {
+    let w = World::new().await;
+    let start = |target: &[&str]| {
+        let out = w.coord(&[&["lead", "--repo", w.repo.to_str().unwrap()], target].concat());
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
+    };
+    assert!(start(&[]).contains("into main"));
+    w.agent("coord-lead").await.is_archived();
+    git(&w.repo, &["switch", "-q", "-c", "develop"]);
+    assert!(start(&[]).contains("into develop"));
+    git(&w.repo, &["switch", "-q", "--detach"]);
+    assert!(start(&[]).contains("already running"), "one that runs needs no branch");
+    w.agent("coord-lead").await.is_archived();
+    assert!(!w.coord(&["lead", "--repo", w.repo.to_str().unwrap()]).status.success(), "into which branch?");
+    assert!(start(&["--target", "main"]).contains("into main"));
+}
+
+#[tokio::test]
+async fn a_lead_that_opened_unnoticed_is_found_again() {
+    let mut w = World::new().await;
+    w.lead(Person::Approves, Protocol::Current).await;
+    w.kill_daemon();
+    let mut saved = w.saved();
+    saved["leads"][0]["agent"] = json!(null);
+    std::fs::write(w.home().join("state.json"), saved.to_string()).unwrap();
+    w.start_daemon().await;
+    let lead = w.lead(Person::Approves, Protocol::Current).await;
+    assert_eq!(w.agents().len(), 1);
+    w.started(&lead, &[("api", &[])]).await;
+}
+
+#[tokio::test]
+async fn reviewers_know_what_was_decided_since_the_plan() {
+    let w = World::new().await;
+    let lead = w.lead(Person::Approves, Protocol::Current).await;
+    let f = w.started(&lead, &[("api", &[])]).await;
+    let (agent, coder) = w.coder("f1-api").await;
+    coder.call("ask_lead", json!({"question": "Which port?"})).await.unwrap();
+    lead.call("message_agent", json!({"feature": f, "agent": "api", "text": "Port 81."})).await.unwrap();
+    let c = w.finish(&agent, &coder, "a.rs", "1").await;
+    assert!(w.agent("f1-api_r1-codex").await.prompt().contains("Port 81."));
+    w.all_approve("f1-api", 1, &c, &[]).await;
+    w.reviews(&lead, &f, "api").await;
+    lead.call("request_changes", json!({"feature": f, "task": "api", "note": "Retry five times"})).await.unwrap();
+    w.finish(&agent, &coder, "a.rs", "2").await;
+    let prompt = w.agent("f1-api_r2-codex").await.prompt().to_string();
+    assert!(prompt.contains("Port 81.") && prompt.contains("Retry five times"), "{prompt}");
+}
+
+#[tokio::test]
+async fn a_message_to_a_coder_under_review_comes_with_the_next_changes() {
+    let w = World::new().await;
+    let lead = w.lead(Person::Approves, Protocol::Current).await;
+    let f = w.started(&lead, &[("api", &[]), ("ui", &[])]).await;
+    let (api, api_mcp) = w.coder("f1-api").await;
+    let (_, ui_mcp) = w.coder("f1-ui").await;
+    let c = w.finish(&api, &api_mcp, "a.rs", "1").await;
+    ui_mcp.call("post", json!({"text": "The field is userId now", "to": "api"})).await.unwrap();
+    w.all_approve("f1-api", 1, &c, &[]).await;
+    w.reviews(&lead, &f, "api").await;
+    assert!(api.inbox().is_empty(), "its work is under review");
+    lead.call("request_changes", json!({"feature": f, "task": "api", "note": "Rename it"})).await.unwrap();
+    let changes = api.told("Rename it").await;
+    assert!(changes.contains("userId now") && changes.contains("another agent"), "{changes}");
+}
+
+#[tokio::test]
+async fn the_tab_of_a_stuck_reviewer_is_named() {
+    let w = World::new().await;
+    let lead = w.lead(Person::Approves, Protocol::Current).await;
+    w.started(&lead, &[("api", &[])]).await;
+    let (agent, coder) = w.coder("f1-api").await;
+    w.finish(&agent, &coder, "a.rs", "1").await;
+    let codex = w.agent("f1-api_r1-codex").await;
+    codex.waits_for_input();
+    let note = w.agent("coord-lead").await.told("waits for input").await;
+    assert!(note.contains(codex.name()), "{note}");
+    let status = lead.json("status", json!({})).await;
+    assert_eq!(status["features"][0]["tasks"][0]["reviews"]["codex"]["tab"], codex.name(), "{status}");
 }

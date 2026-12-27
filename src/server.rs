@@ -69,9 +69,9 @@ async fn admin_door(State(admin_sha): State<Arc<str>>, request: Request, next: N
     next.run(request).await
 }
 
-/// Text for the terminal, or what went wrong.
-fn plain(result: Result<String>) -> Response {
-    match result {
+/// Text for the terminal, or what went wrong. The work goes on when whoever asked hangs up.
+async fn finish(work: impl Future<Output = Result<String>> + Send + 'static) -> Response {
+    match tokio::spawn(work).await.unwrap_or_else(|e| Err(e.into())) {
         Ok(text) => text.into_response(),
         Err(e) => (StatusCode::CONFLICT, format!("{e:#}")).into_response(),
     }
@@ -101,7 +101,7 @@ pub fn router(coordinator: Arc<Coordinator>, home: &Path) -> Result<Router> {
         .route(
             "/admin/leads",
             post(async |State(c): State<Arc<Coordinator>>, Json(new): Json<NewLead>| {
-                plain(c.add_lead(new.repo, new.target).await)
+                finish(async move { c.add_lead(new.repo, new.target).await }).await
             }),
         )
         .route(
@@ -114,7 +114,7 @@ pub fn router(coordinator: Arc<Coordinator>, home: &Path) -> Result<Router> {
         .route(
             "/admin/approvals/{id}",
             post(async |State(c): State<Arc<Coordinator>>, UrlPath(id): UrlPath<u32>, Json(d): Json<Decision>| {
-                plain(c.decide_from_terminal(id, d.approve).await)
+                finish(async move { c.decide_from_terminal(id, d.approve).await }).await
             }),
         )
         .layer(middleware::from_fn_with_state(Arc::<str>::from(token_sha(&admin)), admin_door))

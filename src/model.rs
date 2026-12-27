@@ -11,8 +11,10 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::board::Claim;
-use crate::git::Trusted;
 use crate::review::{Previous, PreviousStatus, ReviewDoc, ReviewFinding, Severity, Verdict};
+
+/// What agents call the lead, and its profile on Board.
+pub const LEAD: &str = "lead";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
@@ -152,6 +154,10 @@ pub struct Task {
     pub findings: Vec<Finding>,
     /// Whether the lead sent it back for more than the blocking findings.
     pub more_to_change: bool,
+    /// What the lead told the coder since the plan. Reviewers have to know it too.
+    pub decisions: Vec<String>,
+    /// Messages from other coders that came during the reviews.
+    pub mail: Vec<String>,
     pub merged: Option<String>,
 }
 
@@ -258,6 +264,7 @@ impl Feature {
                 "{:?} isn't a usable task key: start with a lowercase letter, then letters, digits or dashes, 40 at most",
                 t.key
             );
+            ensure!(t.key != LEAD, "a task can't be called {LEAD}, because messages to {LEAD} go to the lead agent");
             ensure!(!draft.tasks[..i].iter().any(|o| o.key == t.key), "two tasks are called {}", t.key);
             ensure!(!t.instructions.trim().is_empty(), "task {} has no instructions", t.key);
             ensure!(t.coder != Some(Provider::Antigravity), "Antigravity can't write the code yet, only review it");
@@ -291,6 +298,8 @@ impl Feature {
                 rounds: vec![],
                 findings: vec![],
                 more_to_change: false,
+                decisions: vec![],
+                mail: vec![],
                 merged: None,
             })
             .collect();
@@ -492,6 +501,9 @@ impl Task {
             f.status = FindingStatus::Sent;
         }
         self.more_to_change = has_note || send.iter().any(|f| f.severity == Severity::Minor);
+        if let Some(note) = note.filter(|_| has_note) {
+            self.decisions.push(note.into());
+        }
         self.phase = Phase::Coding;
         Ok(send)
     }
@@ -547,8 +559,6 @@ pub struct Lead {
     /// The branch finished work is merged into.
     pub target: String,
     pub token_sha: String,
-    /// The repository's settings when the person last ran `coord lead`.
-    pub git: Trusted,
     pub agent: Option<AgentRef>,
 }
 

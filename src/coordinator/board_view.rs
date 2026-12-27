@@ -3,9 +3,9 @@
 //! Every task has a code task on Board for each round, three review tasks that wait for it, and
 //! one merge task that waits for whatever is last.
 
+use super::COORDINATOR;
 use super::seat::Seat;
-use super::{COORDINATOR, LEAD};
-use crate::model::{BoardOp, Feature, Phase, Round, State, Task};
+use crate::model::{BoardOp, Feature, LEAD, Phase, Round, State, Task};
 use crate::prompts;
 
 fn merge_key(f: &Feature, task: &str) -> String {
@@ -41,6 +41,14 @@ pub fn started(s: &mut State, f: &Feature) {
             text: format!("Merge {}", t.key),
             needs: vec![coder.board_key()],
         });
+    }
+}
+
+/// An agent sits down to work.
+pub fn taken(s: &mut State, seat: &Seat) {
+    // Unless it takes over from one that was archived.
+    if !s.claims.contains_key(&seat.board_key()) {
+        s.queue(claim(seat));
     }
 }
 

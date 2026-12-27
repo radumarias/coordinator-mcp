@@ -359,6 +359,9 @@ impl Agent {
     pub fn stops(&self) {
         std::fs::write(self.file("state"), "done").unwrap();
     }
+    pub fn waits_for_input(&self) {
+        std::fs::write(self.file("state"), "needs_input").unwrap();
+    }
     /// The person closes its tab, and keeps the task.
     pub fn closes(&self) {
         std::fs::write(self.file("state"), "inactive").unwrap();

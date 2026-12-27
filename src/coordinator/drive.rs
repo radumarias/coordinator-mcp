@@ -147,7 +147,6 @@ impl Coordinator {
                 anyhow::Ok((f.clone(), f.task(&seat.task)?.clone(), s.lead(&f.lead)?.clone()))
             })
             .await?;
-        self.take_task(&seat.board_key(), &seat.profile()).await?;
         // It may be there already, if the coordinator went down just after starting it.
         let name = seat.agent_name(&f);
         let agent = match self.runner.find(&name).await? {
@@ -165,6 +164,7 @@ impl Coordinator {
                 match seat.find_mut(s) {
                     Some(worker) => {
                         *worker = Worker { agent: Some(agent), question: None, watch: fresh_watch() };
+                        board_view::taken(s, seat);
                         if seat.reviewer.is_none() {
                             board_view::say(s, &f, COORDINATOR, None, format!("{} works on {}.", t.coder, t.key));
                         }
@@ -209,9 +209,9 @@ impl Coordinator {
         self.check_isolation()?;
         let commit = &t.round().context("no round is open")?.commit;
         let path = self.review_folder(&name);
-        git::add_review_worktree(&lead.repo, &path, commit, &lead.git).await?;
-        ReviewFolder(path.clone()).clear();
         let base = git::merge_base(&lead.repo, &lead.target, commit).await?;
+        git::add_review_copy(&lead.repo, &path, commit, &base).await?;
+        ReviewFolder(path.clone()).clear();
         Ok(StartSpec {
             name,
             repo: lead.repo.clone(),
@@ -267,7 +267,7 @@ impl Coordinator {
             let idle = idle_since.elapsed().min(Duration::from_millis(now().saturating_sub(watch.since)));
             let attention = match outcome {
                 Ok(WaitOutcome::Running) => None,
-                Ok(WaitOutcome::NeedsInput) => Some("waits for input in its Termic tab".to_string()),
+                Ok(WaitOutcome::NeedsInput) => Some("waits for input".to_string()),
                 Err(why) => Some(why),
                 Ok(WaitOutcome::Stopped) if watch.attempts >= timing.max_nudges => {
                     // Already reported, or about to be.
@@ -439,16 +439,15 @@ impl Coordinator {
     async fn try_stop(&self, retired: &Retired) -> Result<()> {
         let agent = &retired.agent;
         if retired.review_of.is_none() && agent.path.exists() {
-            let trusted = self.store.read(|s| s.lead(&retired.lead).map(|l| l.git.clone())).await?;
             // Stopping it deletes its worktree.
-            ensure!(git::is_clean(&agent.path, &trusted).await?, "{} has uncommitted work", agent.path.display());
+            ensure!(git::is_clean(&agent.path).await?, "{} has uncommitted work", agent.path.display());
         }
         if let Err(e) = self.runner.stop(agent).await {
             // Somebody may have archived it by hand.
             ensure!(self.runner.find(&agent.id).await?.is_none(), e);
         }
         if let Some(repo) = &retired.review_of {
-            git::remove_worktree(repo, &self.review_folder(&agent.name)).await?;
+            git::remove_review_copy(repo, &self.review_folder(&agent.name)).await?;
         }
         Ok(())
     }
@@ -462,9 +461,10 @@ fn set_attention(s: &mut State, seat: &Seat, why: Option<String>) -> Result<()> 
         return Ok(());
     }
     worker.watch.attention = why.clone();
+    let tab = worker.agent.as_ref().map(|a| format!(" Its Termic tab is {}.", a.name)).unwrap_or_default();
     if let Some(why) = why {
         let lead = s.feature(&seat.feature)?.lead.clone();
-        s.tell_lead(&lead, prompts::notice(&format!("{seat} {why}. status shows its tab.")));
+        s.tell_lead(&lead, prompts::notice(&format!("{seat} {why}.{tab}")));
     }
     Ok(())
 }

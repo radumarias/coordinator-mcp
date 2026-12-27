@@ -16,7 +16,7 @@ use crate::model::{AgentRef, Provider};
 pub enum Place {
     /// A new worktree on a new branch, cut from `base`.
     NewWorktree { base: String },
-    /// A worktree that is already there.
+    /// A folder that is already there, and is listed as a worktree of the repository.
     Existing { path: PathBuf },
     /// The repository's own checkout.
     MainCheckout,

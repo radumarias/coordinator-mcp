@@ -74,6 +74,12 @@ pub fn reviewer(f: &Feature, t: &Task, base: &str) -> String {
         earlier += "\n# Accepted by the person\n\nDon't raise these again:\n\n";
         earlier += &list(waived);
     }
+    let decided = if t.decisions.is_empty() {
+        String::new()
+    } else {
+        let all: String = t.decisions.iter().map(|d| format!("- {d}\n")).collect();
+        format!("\n# Decided since then\n\nThe lead told the coder this, and it goes before the text above:\n\n{all}")
+    };
     let previous = if t.open_blockers().is_empty() {
         "[]".to_string()
     } else {
@@ -82,7 +88,7 @@ pub fn reviewer(f: &Feature, t: &Task, base: &str) -> String {
     format!(
         "Review one commit. You are one of three independent reviewers, and none of you sees the \
          others' work.\n\n\
-         # What was asked for\n\n{request}\n\n## {task}\n\n{instructions}\n{earlier}\n\
+         # What was asked for\n\n{request}\n\n## {task}\n\n{instructions}\n{decided}{earlier}\n\
          # What to review\n\n\
          Commit {commit}, which is checked out here. See the change with:\n\n\
          git diff {base} {commit}\n\n\
@@ -109,13 +115,18 @@ fn list<'a>(findings: impl IntoIterator<Item = &'a Finding>) -> String {
     findings.into_iter().map(|f| format!("- {f}\n")).collect()
 }
 
-pub fn changes(findings: &[Finding], note: Option<&str>) -> String {
+/// `mail` are messages from other coders that came during the reviews.
+pub fn changes(findings: &[Finding], note: Option<&str>, mail: &[String]) -> String {
     let mut text = String::from("[coordinator] The reviews are in, and some things need to change.\n\n");
     text += &list(findings);
     if let Some(note) = note {
         text += &format!("\nFrom the lead: {note}\n");
     }
-    text + "\nFix them, commit everything and call report again. The new commit gets three new reviews."
+    text += "\nFix them, commit everything and call report again. The new commit gets three new reviews.";
+    if !mail.is_empty() {
+        text += &format!("\n\nThis came while your work was with the reviewers:\n\n{}", mail.join("\n\n"));
+    }
+    text
 }
 
 /// Something the program itself has to say.

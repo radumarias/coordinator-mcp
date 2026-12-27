@@ -23,7 +23,7 @@ Tasks and discussions are on a local [Vercel Board](https://github.com/vercel/bo
 ## What you need
 
 - A Mac. The reviewers are kept apart by Termic's sandbox, which exists only on macOS. See [Other systems](#other-systems).
-- Termic, open, with its `termic` command installed, and your repository added as a project
+- Termic, open, with its `termic` command installed, and your repository added as a project that doesn't run in Docker by default
 - Claude Code (2.1.323 or newer), Codex and Antigravity, installed and signed in
 - Rust 1.91 or newer, Node.js 22 or newer, and git 2.40 or newer
 
@@ -87,7 +87,8 @@ It isn't a wall against a hostile agent on your own account.
 
 - The lead and the coders run as you, outside a sandbox. One that set out to could read `~/.coord`, including sealed reviews and the tokens there, or run git itself. Protect your main branch on GitHub if that matters.
 - Coders run without asking for permission at each step.
-- A sandboxed reviewer can't read the other reviewers' folders or `~/.coord`. It can still write to the repository's shared `.git`. So before a merge the coordinator checks the content of everything it merges against its hash, it runs no git hooks, and it stops when git settings that could run another program changed since you last ran `coord lead`. A Claude reviewer may be able to read Claude Code's own history in `~/.claude`.
+- A sandboxed reviewer works in a small repository of its own, with the commit and the last 50 before the branch. It can't change your repository, and it can't read the other reviewers' folders or the rest of `~/.coord`. Files in Git LFS are only pointers there. A Claude reviewer may be able to read Claude Code's own history in `~/.claude`.
+- Merges run none of the repository's git hooks.
 - What the coordinator knows is in `~/.coord/state.json`. Board shows it. Changing a task on Board by hand changes nothing else.
 
 ## Other systems

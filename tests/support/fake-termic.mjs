@@ -3,7 +3,7 @@
 // FAKE_TERMIC_DIR and makes real git worktrees, but starts no agent: the test plays the agents
 // by writing files and setting each task's state.
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync, appendFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync, appendFileSync } from "node:fs";
 import { join } from "node:path";
 
 const root = process.env.FAKE_TERMIC_DIR;
@@ -43,7 +43,15 @@ if (verb === "new") {
   if (tasks().some((t) => !t.archived && t.name === name)) fail(1, `a task named "${name}" already exists in this project`);
   const id = `t${tasks().length + 1}-${process.pid}`;
   let path = process.cwd(), branch = "main";
-  if (flags["--from"]) { path = flags["--from"]; branch = "HEAD"; }
+  if (flags["--from"]) {
+    if (flags["--project"] !== "p1") fail(1, `no project named "${flags["--project"]}"`);
+    path = flags["--from"];
+    branch = "HEAD";
+    const listed = git(readFileSync(join(root, "project"), "utf8"), "worktree", "list", "--porcelain").split("\n");
+    if (!listed.includes(`worktree ${realpathSync(path)}`)) fail(1, "that path is not a worktree of this repo");
+  } else {
+    writeFileSync(join(root, "project"), process.cwd());
+  }
   if (flags["--worktree"]) {
     branch = `termic/${name}`;
     path = join(root, "worktrees", name);
@@ -72,13 +80,22 @@ if (verb === "new") {
     if (Date.now() > until) { console.log(JSON.stringify({ task_id: t.id, outcome: "timeout" })); process.exit(7); }
     await new Promise((r) => setTimeout(r, 25));
   }
+} else if (verb === "project") {
+  console.log(JSON.stringify({ projects: [{ id: "p1", name: "p", root_path: readFileSync(join(root, "project"), "utf8") }] }));
+} else if (verb === "status") {
+  const t = find(words[0]);
+  const docker = existsSync(join(root, "docker-by-default")) && t.branch === "HEAD";
+  console.log(JSON.stringify({ task: { ...summary(t), work_state: workState(t), sandbox: docker ? "off" : t.sandbox } }));
 } else if (verb === "list") {
   const live = tasks().filter((t) => !t.archived);
   console.log(JSON.stringify({ tasks: live.map((t) => ({ ...summary(t), work_state: workState(t) })) }));
 } else if (verb === "archive") {
   if (!flags["--yes"]) fail(1, "needs --yes");
   const t = find(words[0]);
-  if (!t.main) git(t.repo, "worktree", "remove", "--force", t.path);
+  if (!t.main) {
+    rmSync(t.path, { recursive: true, force: true });
+    git(t.repo, "worktree", "prune");
+  }
   save({ ...t, archived: true });
   console.log(JSON.stringify({ task_id: t.id, name: t.name, project: "p", killed_agents: 1 }));
 } else fail(2, `unknown command ${verb}`);

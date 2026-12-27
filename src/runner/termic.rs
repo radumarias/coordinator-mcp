@@ -90,6 +90,18 @@ impl TermicRunner {
         })
     }
 
+    /// Termic's id for the project in this folder.
+    async fn project(&self, repo: &Path) -> Result<String> {
+        let answer = self.check(None, &strings(&["project", "list", "--json"]), None).await?;
+        let here = |p: &&Value| {
+            let root = p["root_path"].as_str().map(Path::new);
+            root.is_some_and(|r| r == repo || r.canonicalize().is_ok_and(|r| r == repo))
+        };
+        let project = answer["projects"].as_array().into_iter().flatten().find(here);
+        let id = project.and_then(|p| p["id"].as_str());
+        Ok(id.with_context(|| format!("Termic has no project for {}", repo.display()))?.into())
+    }
+
     async fn check(&self, dir: Option<&Path>, args: &[String], stdin: Option<&str>) -> Result<Value> {
         let a = self.run(dir, args, stdin, COMMAND_LIMIT).await?;
         if a.code != 0 {
@@ -173,8 +185,23 @@ impl AgentRunner for TermicRunner {
         if let Some(mcp) = &spec.mcp {
             write_token_file(&self.tokens, mcp, spec)?;
         }
-        let answer = self.check(Some(&spec.repo), &new_args(spec, &self.tokens), Some(&plain(&spec.prompt))).await?;
-        agent_ref(&answer["task"])
+        let mut args = new_args(spec, &self.tokens);
+        if let Place::Existing { .. } = spec.place {
+            args.extend(["--project".into(), self.project(&spec.repo).await?]);
+        }
+        let answer = self.check(Some(&spec.repo), &args, Some(&plain(&spec.prompt))).await?;
+        let agent = agent_ref(&answer["task"])?;
+        if spec.sandboxed && self.isolates() {
+            let status = self.check(None, &strings(&["status", &agent.id, "--json"]), None).await?;
+            if status["task"]["sandbox"] != "enforce" {
+                self.stop(&agent).await?;
+                bail!(
+                    "Termic didn't use its own sandbox. If this project runs in Docker by default, turn that off in \
+                     the project's settings in Termic"
+                );
+            }
+        }
+        Ok(agent)
     }
 
     async fn find(&self, agent: &str) -> Result<Option<Found>> {

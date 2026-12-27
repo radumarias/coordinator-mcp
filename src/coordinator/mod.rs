@@ -20,10 +20,10 @@ use tokio::sync::Notify;
 
 use crate::board::{Board, Message};
 use crate::config::{Config, Isolation};
-use crate::git::{self, MergeError, Trusted};
+use crate::git::{self, MergeError};
 use crate::model::{
-    Action, Approval, Feature, FeatureState, FindingStatus, Lead, Phase, PlanDraft, Provider, Recipient, Round, State,
-    Task, Watch,
+    Action, Approval, Feature, FeatureState, FindingStatus, LEAD, Lead, Phase, PlanDraft, Provider, Recipient, Round,
+    State, Task, Watch,
 };
 use crate::prompts;
 use crate::review::ReviewFolder;
@@ -34,7 +34,7 @@ use seat::Seat;
 
 /// The profile the coordinator writes under on Board.
 const COORDINATOR: &str = "coordinator";
-const LEAD: &str = "lead";
+const NOT_KNOWN_YET: &str = "the coordinator doesn't know this coder yet. Try again in a moment";
 
 pub struct Coordinator {
     home: PathBuf,
@@ -47,6 +47,7 @@ pub struct Coordinator {
     /// Background jobs that are running, by name.
     busy: Mutex<HashSet<String>>,
     syncing: tokio::sync::Mutex<()>,
+    adding_lead: tokio::sync::Mutex<()>,
     merging: tokio::sync::Mutex<()>,
     /// Why Board couldn't be reached the last time it was needed.
     board_problem: Mutex<Option<String>>,
@@ -99,11 +100,39 @@ fn ask(s: &mut State, seat: &Seat, question: &str) -> Result<()> {
     Ok(())
 }
 
-/// Passes a note to a coder. One whose work is with the reviewers finds it in its inbox later.
-fn tell_coder(s: &mut State, t: &Task, note: String) {
-    if let Some(agent) = t.worker.agent.clone().filter(|_| t.phase == Phase::Coding) {
-        s.tell(Recipient::Agent(agent), note);
+/// Passes a note to a coder. One whose work is with the reviewers gets it with the changes they ask
+/// for, because it shouldn't start on anything now.
+fn tell_coder(s: &mut State, feature: &str, t: &Task, note: String) -> Result<()> {
+    match t.worker.agent.clone() {
+        Some(agent) if t.phase == Phase::Coding => s.tell(Recipient::Agent(agent), note),
+        _ => s.feature_mut(feature)?.task_mut(&t.key)?.mail.push(note),
     }
+    Ok(())
+}
+
+/// Does what the person approved, except for a merge, which takes longer.
+fn carry_out(s: &mut State, action: &Action) -> Result<()> {
+    match action {
+        Action::Start { feature } => {
+            let f = s.feature_mut(feature)?;
+            f.state = FeatureState::Running;
+            let waiting = f.clone();
+            f.release_tasks();
+            board_view::started(s, &waiting);
+        }
+        Action::Waive { feature, task, finding, reason } => {
+            s.feature_mut(feature)?.task_mut(task)?.waive(finding, reason)?;
+            let f = s.feature(feature)?.clone();
+            let text = format!("The person accepted {finding} in {task} as it is: {reason}");
+            board_view::say(s, &f, COORDINATOR, None, text);
+        }
+        Action::Merge { .. } => {}
+    }
+    Ok(())
+}
+
+fn lead_tab(lead: &Lead) -> String {
+    format!("coord-lead-{}-{}", lead.id, lead.uid)
 }
 
 impl Coordinator {
@@ -123,6 +152,7 @@ impl Coordinator {
             wake: Notify::new(),
             busy: Mutex::default(),
             syncing: tokio::sync::Mutex::default(),
+            adding_lead: tokio::sync::Mutex::default(),
             merging: tokio::sync::Mutex::default(),
             board_problem: Mutex::default(),
         })
@@ -169,37 +199,36 @@ impl Coordinator {
 
     /// Starts a lead for a repository, or finds the one that is already running.
     pub async fn add_lead(&self, repo: PathBuf, target: Option<String>) -> Result<String> {
+        let _one_at_a_time = self.adding_lead.lock().await;
         let (repo, current) = git::checkout(&repo).await?;
         if let Some(target) = &target {
             ensure!(git::is_branch(&repo, target).await?, "there is no branch {target}");
         }
-        // The person runs this, so what is set up in the repository now is what they expect.
-        let trusted = Trusted::now(&repo).await?;
         let known = self.store.read(|s| s.leads.iter().find(|l| l.repo == repo).cloned()).await;
-        if let Some(lead) = &known
-            && let Some(agent) = &lead.agent
-            && let Some(found) = self.runner.find(&agent.id).await?
-        {
-            let moved = target.is_some_and(|t| t != lead.target);
-            ensure!(
-                !moved,
-                "the lead in the Termic tab {} merges into {}. Archive it first",
-                found.agent.name,
-                lead.target
-            );
-            self.change(|s| {
-                if let Some(l) = s.leads.iter_mut().find(|l| l.id == lead.id) {
-                    l.git = trusted;
-                }
-                if !found.open {
-                    s.tell_lead(&lead.id, prompts::notice("The person is back. Call status and say where things are."));
-                }
-                Ok(())
-            })
-            .await?;
-            let how = if found.open { "is already running" } else { "is coming back" };
-            return Ok(format!("The lead for this repository {how}, in the Termic tab {}.", found.agent.name));
+        if let Some(lead) = &known {
+            // Without an id, the coordinator went down while Termic opened the tab.
+            let agent = lead.agent.as_ref().map_or_else(|| lead_tab(lead), |a| a.id.clone());
+            if let Some(found) = self.runner.find(&agent).await? {
+                let tab = found.agent.name.clone();
+                let moved = target.is_some_and(|t| t != lead.target);
+                ensure!(!moved, "the lead in the Termic tab {tab} merges into {}. Archive it first", lead.target);
+                self.change(|s| {
+                    if let Some(l) = s.leads.iter_mut().find(|l| l.id == lead.id) {
+                        l.agent.get_or_insert(found.agent);
+                    }
+                    if !found.open {
+                        let text = "The person is back. Call status and say where things are.";
+                        s.tell_lead(&lead.id, prompts::notice(text));
+                    }
+                    Ok(())
+                })
+                .await?;
+                let how = if found.open { "is already running" } else { "is coming back" };
+                return Ok(format!("The lead for this repository {how}, in the Termic tab {tab}."));
+            }
         }
+        let target =
+            target.or(current).context("no branch is checked out. Name the one to merge into with --target")?;
         let token = new_token();
         let lead = self
             .store
@@ -209,9 +238,8 @@ impl Coordinator {
                     id: known.as_ref().map_or(next, |l| l.id.clone()),
                     uid: new_uid(),
                     repo: repo.clone(),
-                    target: target.or(known.map(|l| l.target)).unwrap_or(current),
+                    target,
                     token_sha: token_sha(&token),
-                    git: trusted,
                     agent: None,
                 };
                 s.leads.retain(|l| l.id != lead.id);
@@ -222,7 +250,7 @@ impl Coordinator {
         let agent = self
             .runner
             .start(&StartSpec {
-                name: format!("coord-lead-{}-{}", lead.id, lead.uid),
+                name: lead_tab(&lead),
                 repo: lead.repo.clone(),
                 provider: Provider::Claude,
                 prompt: prompts::lead(&lead),
@@ -269,14 +297,13 @@ impl Coordinator {
     pub async fn cancel_plan(&self, lead: &str, feature: &str) -> Result<String> {
         // A merge that has begun is finished first.
         let _no_merge = self.merging.lock().await;
-        let (f, trusted) =
-            self.store.read(|s| anyhow::Ok((owned(s, lead, feature)?.clone(), s.lead(lead)?.git.clone()))).await?;
+        let f = self.store.read(|s| owned(s, lead, feature).cloned()).await?;
         let mut kept = vec![];
         for t in f.tasks.iter().filter(|t| t.phase != Phase::Merged) {
             // Stopping an agent removes its worktree, and with it whatever isn't committed.
             if let Some(agent) = &t.worker.agent
                 && agent.path.exists()
-                && !git::is_clean(&agent.path, &trusted).await.unwrap_or(false)
+                && !git::is_clean(&agent.path).await.unwrap_or(false)
             {
                 kept.push(agent.clone());
             }
@@ -367,10 +394,7 @@ impl Coordinator {
 
     /// The commit of a task that may be merged right now.
     async fn mergeable(&self, lead: &str, feature: &str, task: &str) -> Result<(Task, String)> {
-        let (t, trusted) = self
-            .store
-            .read(|s| anyhow::Ok((owned(s, lead, feature)?.task(task)?.clone(), s.lead(lead)?.git.clone())))
-            .await?;
+        let t = self.store.read(|s| owned(s, lead, feature)?.task(task).cloned()).await?;
         // The rules that need no look at the worktree come first: theirs are the clearer refusals.
         let reviewed = t.round().map(|r| r.commit.clone()).unwrap_or_default();
         t.merge_gate(&reviewed, true)?;
@@ -379,7 +403,7 @@ impl Coordinator {
             // Its tab was archived. What was reviewed can't have changed.
             return Ok((t, reviewed));
         }
-        let clean = git::is_clean(&agent.path, &trusted).await?;
+        let clean = git::is_clean(&agent.path).await?;
         let commit = t.merge_gate(&git::head(&agent.path).await?, clean)?;
         Ok((t, commit))
     }
@@ -434,15 +458,18 @@ impl Coordinator {
     /// it was given for.
     pub async fn decide(self: &Arc<Self>, id: u32, nonce: Option<&str>, approved: bool) -> Result<String> {
         let approval = self
-            .store
-            .update(|s| {
+            .change(|s| {
                 let asked = |a: &Approval| a.id == id && nonce.is_none_or(|n| n == a.nonce);
                 let i = s.approvals.iter().position(asked);
                 let i = i.with_context(|| format!("question {id} isn't waiting for an answer"))?;
                 if approved {
                     s.check(&s.approvals[i].action)?;
                 }
-                Ok(s.approvals.remove(i))
+                let approval = s.approvals.remove(i);
+                if approved {
+                    carry_out(s, &approval.action)?;
+                }
+                Ok(approval)
             })
             .await?;
         if !approved {
@@ -450,15 +477,6 @@ impl Coordinator {
         }
         match approval.action {
             Action::Start { feature } => {
-                self.change(|s| {
-                    let f = s.feature_mut(&feature)?;
-                    f.state = FeatureState::Running;
-                    let waiting = f.clone();
-                    f.release_tasks();
-                    board_view::started(s, &waiting);
-                    Ok(())
-                })
-                .await?;
                 Ok(format!("{feature} has started. Messages arrive here when something needs you."))
             }
             Action::Merge { feature, task, commit, target } => {
@@ -466,20 +484,10 @@ impl Coordinator {
                 let this = self.clone();
                 tokio::spawn(async move { this.merge(&approval.lead, &feature, &task, &commit, &target).await }).await?
             }
-            Action::Waive { feature, task, finding, reason } => {
-                self.change(|s| {
-                    s.feature_mut(&feature)?.task_mut(&task)?.waive(&finding, &reason)?;
-                    let f = s.feature(&feature)?.clone();
-                    let text = format!("The person accepted {finding} in {task} as it is: {reason}");
-                    board_view::say(s, &f, COORDINATOR, None, text);
-                    Ok(())
-                })
-                .await?;
-                Ok(format!(
-                    "{finding} is accepted as it is. If {task} was already sent back and nothing else has to change, \
-                     tell its coder to call report again."
-                ))
-            }
+            Action::Waive { task, finding, .. } => Ok(format!(
+                "{finding} is accepted as it is. If {task} was already sent back and nothing else has to change, tell \
+                 its coder to call report again."
+            )),
         }
     }
 
@@ -518,7 +526,7 @@ impl Coordinator {
         let (l, f) = self.store.read(|s| anyhow::Ok((s.lead(lead)?.clone(), s.feature(feature)?.clone()))).await?;
         let trailer = format!("Coordinator-Task: {}/{task}", f.channel());
         let message = format!("Merge {task}: {}\n\n{}\n\n{trailer}", t.title, f.title);
-        let merged = git::merge(&l.repo, target, commit, &message, &l.git).await.map_err(|e| match e {
+        let merged = git::merge(&l.repo, target, commit, &message).await.map_err(|e| match e {
             MergeError::Dirty(dir) => anyhow::anyhow!(
                 "{} is checked out in {} with uncommitted changes. The person has to commit or stash them first",
                 target,
@@ -582,15 +590,18 @@ impl Coordinator {
         findings: &[String],
         note: Option<&str>,
     ) -> Result<String> {
+        // A merge that has begun is finished first.
+        let _no_merge = self.merging.lock().await;
         let count = self
             .change(|s| {
                 owned(s, lead, feature)?;
                 let t = s.feature_mut(feature)?.task_mut(task)?;
                 let send = t.request_changes(findings, note)?;
+                let mail = std::mem::take(&mut t.mail);
                 t.worker.watch = fresh_watch();
                 let agent = t.worker.agent.clone().context("the coder is gone")?;
                 let f = s.feature(feature)?.clone();
-                let text = prompts::changes(&send, note);
+                let text = prompts::changes(&send, note, &mail);
                 board_view::changes_requested(s, &f, &Seat::coder(&f, f.task(task)?), text.clone());
                 s.tell(Recipient::Agent(agent), text);
                 Ok(send.len())
@@ -610,7 +621,8 @@ impl Coordinator {
                 format!("{agent} isn't working now. Send a coder new work with request_changes, after the reviews")
             })?;
             let running = worker.agent.clone().with_context(|| format!("{agent} isn't running yet"))?;
-            let answered = worker.question.take().is_some();
+            let question = worker.question.take();
+            let answered = question.is_some();
             worker.watch = fresh_watch();
             if seat.reviewer.is_some() {
                 ensure!(
@@ -620,6 +632,8 @@ impl Coordinator {
                 // Before the reviewer is watched again, so the question isn't taken twice.
                 ReviewFolder(running.path.clone()).clear_question();
             } else {
+                let decision = question.map_or_else(|| text.into(), |q| format!("Asked \"{q}\": {text}"));
+                s.feature_mut(feature)?.task_mut(&seat.task)?.decisions.push(decision);
                 board_view::told(s, &f, &seat, text, answered);
             }
             s.tell(Recipient::Agent(running), prompts::answer(text));
@@ -672,11 +686,11 @@ impl Coordinator {
                 Some(key) => {
                     let other = others.find(|t| t.key == key);
                     let other = other.with_context(|| format!("there is no other coder called {key} right now"))?;
-                    tell_coder(s, other, note);
+                    tell_coder(s, &f.id, other, note)?;
                     Some(Seat::coder(&f, other).profile())
                 }
                 None => {
-                    others.for_each(|t| tell_coder(s, t, note.clone()));
+                    others.try_for_each(|t| tell_coder(s, &f.id, t, note.clone()))?;
                     None
                 }
             };
@@ -696,6 +710,7 @@ impl Coordinator {
     pub async fn ask_lead(&self, who: &CoderId, question: &str) -> Result<String> {
         ensure!(!question.trim().is_empty(), "the question is empty");
         let (f, me) = self.coder_task(who).await?;
+        ensure!(me.worker.agent.is_some(), NOT_KNOWN_YET);
         let seat = Seat::coder(&f, &me);
         self.change(|s| {
             ask(s, &seat, question)?;
@@ -710,7 +725,7 @@ impl Coordinator {
         let (f, t) = self.coder_task(who).await?;
         ensure!(t.worker.question.is_none(), "your question is still waiting for the lead");
         ensure!(t.phase == Phase::Coding, "your work is already with the reviewers");
-        let agent = t.worker.agent.context("the coordinator doesn't know this coder yet. Try again in a moment")?;
+        let agent = t.worker.agent.context(NOT_KNOWN_YET)?;
         let lead = self.store.read(|s| s.lead(&f.lead).cloned()).await?;
         let commit = git::head(&agent.path).await?;
         ensure!(
@@ -718,7 +733,7 @@ impl Coordinator {
             "there is no new commit to review. Commit your work first"
         );
         ensure!(
-            git::is_clean(&agent.path, &lead.git).await?,
+            git::is_clean(&agent.path).await?,
             "you have uncommitted changes. Commit them, or remove what doesn't belong, and report again"
         );
         let settled = self
@@ -786,12 +801,16 @@ fn task_status(s: &State, f: &Feature, t: &Task, needs: &mut Vec<String>) -> Val
         // Not in the round's own order, which the aliases follow.
         for provider in Provider::ALL {
             let Some(slot) = r.reviews.iter().find(|slot| slot.provider == provider) else { continue };
-            v["reviews"][provider.slug()] = json!(match (&slot.review, &slot.worker.question, &slot.worker.agent) {
+            let state = match (&slot.review, &slot.worker.question, &slot.worker.agent) {
                 (Some(_), ..) => "received",
                 (_, Some(_), _) => "asked a question",
                 (_, _, Some(_)) => "working",
                 _ => "starting",
-            });
+            };
+            v["reviews"][provider.slug()] = json!({"state": state});
+            if let Some(a) = &slot.worker.agent {
+                v["reviews"][provider.slug()]["tab"] = json!(a.name);
+            }
             seats.push(Seat::reviewer(f, t, provider));
         }
     }
