@@ -28,7 +28,8 @@ const summary = (t) => ({ id: t.id, name: t.name, project: "p", agent: t.agent, 
 
 const [verb, ...rest] = process.argv.slice(2);
 const flags = {}, words = [], agentArgs = [];
-const boolean = new Set(["--worktree", "--main", "--yolo", "--json", "--no-group", "--queue", "--yes", "--resume"]);
+if (!rest.includes("--no-launch")) fail(9, "this would open Termic again after the person quit it");
+const boolean = new Set(["--no-launch", "--worktree", "--main", "--yolo", "--json", "--no-group", "--queue", "--yes", "--resume"]);
 for (let i = 0; i < rest.length; i++) {
   const a = rest[i];
   if (a.startsWith("--arg=")) agentArgs.push(a.slice(6));

@@ -48,7 +48,7 @@ Nothing is pushed.
 
 | Command | What it does |
 | --- | --- |
-| `coord serve` | Runs the coordinator, and Board if it isn't running |
+| `coord serve` | Runs the coordinator, and Board if it isn't running. It never opens Termic by itself |
 | `coord lead [--repo PATH] [--target BRANCH]` | Opens a lead for a repository, or tells you where it is |
 | `coord status` | Shows what runs and what waits for you |
 | `coord approve N`, `coord reject N` | Answers a question outside the chat |
@@ -88,6 +88,8 @@ It isn't a wall against a hostile agent on your own account.
 - The lead and the coders run as you, outside a sandbox. One that set out to could read `~/.coord`, including sealed reviews and the tokens there, or run git itself. Protect your main branch on GitHub if that matters.
 - Coders run without asking for permission at each step.
 - A sandboxed reviewer works in a small repository of its own, with the commit and the last 50 before the branch. It can't change your repository, and it can't read the other reviewers' folders or the rest of `~/.coord`. Files in Git LFS are only pointers there. A Claude reviewer may be able to read Claude Code's own history in `~/.claude`.
+- Don't restart a reviewer's closed tab by hand. Termic would work out its sandbox again, from a folder the reviewer could have changed. The coordinator starts another reviewer instead.
+- Termic's sandbox leaves some of your own files writable to agents, such as `~/.gitconfig` and `~/.zshrc`.
 - Merges run none of the repository's git hooks.
 - What the coordinator knows is in `~/.coord/state.json`. Board shows it. Changing a task on Board by hand changes nothing else.
 

@@ -11,7 +11,7 @@ mod seat;
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
@@ -49,8 +49,14 @@ pub struct Coordinator {
     syncing: tokio::sync::Mutex<()>,
     adding_lead: tokio::sync::Mutex<()>,
     merging: tokio::sync::Mutex<()>,
-    /// Why Board couldn't be reached the last time it was needed.
-    board_problem: Mutex<Option<String>>,
+    board_problem: Mutex<Option<BoardProblem>>,
+}
+
+/// Why Board can't be reached.
+struct BoardProblem {
+    why: String,
+    since: Instant,
+    leads_know: bool,
 }
 
 /// The coder behind a call: its feature and its task.
@@ -100,12 +106,16 @@ fn ask(s: &mut State, seat: &Seat, question: &str) -> Result<()> {
     Ok(())
 }
 
-/// Passes a note to a coder. One whose work is with the reviewers gets it with the changes they ask
-/// for, because it shouldn't start on anything now.
-fn tell_coder(s: &mut State, feature: &str, t: &Task, note: String) -> Result<()> {
+/// Passes a message on to another coder. One whose work is with the reviewers gets it with the
+/// changes they ask for, because it shouldn't start on anything now, and the lead hears about it.
+fn tell_coder(s: &mut State, f: &Feature, t: &Task, from: &str, text: &str) -> Result<()> {
+    let note = prompts::relayed(from, text);
     match t.worker.agent.clone() {
-        Some(agent) if t.phase == Phase::Coding => s.tell(Recipient::Agent(agent), note),
-        _ => s.feature_mut(feature)?.task_mut(&t.key)?.mail.push(note),
+        Some(agent) if t.phase == Phase::Coding => s.tell(Recipient::Coder(agent), note),
+        _ => {
+            s.feature_mut(&f.id)?.task_mut(&t.key)?.mail.push(note);
+            s.tell_lead(&f.lead, prompts::held_back(&f.id, &t.key, from, text));
+        }
     }
     Ok(())
 }
@@ -113,7 +123,7 @@ fn tell_coder(s: &mut State, feature: &str, t: &Task, note: String) -> Result<()
 /// Does what the person approved, except for a merge, which takes longer.
 fn carry_out(s: &mut State, action: &Action) -> Result<()> {
     match action {
-        Action::Start { feature } => {
+        Action::Start { feature, .. } => {
             let f = s.feature_mut(feature)?;
             f.state = FeatureState::Running;
             let waiting = f.clone();
@@ -121,7 +131,14 @@ fn carry_out(s: &mut State, action: &Action) -> Result<()> {
             board_view::started(s, &waiting);
         }
         Action::Waive { feature, task, finding, reason } => {
-            s.feature_mut(feature)?.task_mut(task)?.waive(finding, reason)?;
+            let t = s.feature_mut(feature)?.task_mut(task)?;
+            t.waive(finding, reason)?;
+            if t.is_settled()
+                && let Some(coder) = t.worker.agent.clone()
+            {
+                t.worker.watch = fresh_watch();
+                s.tell(Recipient::Coder(coder), prompts::nothing_left(finding));
+            }
             let f = s.feature(feature)?.clone();
             let text = format!("The person accepted {finding} in {task} as it is: {reason}");
             board_view::say(s, &f, COORDINATOR, None, text);
@@ -247,13 +264,15 @@ impl Coordinator {
                 Ok(lead)
             })
             .await?;
+        let busy =
+            self.store.read(|s| s.features.iter().any(|f| f.lead == lead.id && f.state == FeatureState::Running)).await;
         let agent = self
             .runner
             .start(&StartSpec {
                 name: lead_tab(&lead),
                 repo: lead.repo.clone(),
                 provider: Provider::Claude,
-                prompt: prompts::lead(&lead),
+                prompt: prompts::lead(&lead, busy),
                 place: Place::MainCheckout,
                 mcp: Some(McpAccess { url: format!("{}/lead", self.config.url()), token }),
                 sandboxed: false,
@@ -318,11 +337,12 @@ impl Coordinator {
                 t.phase = Phase::Cancelled;
             }
             for t in before.tasks.iter().filter(|t| t.phase != Phase::Merged) {
-                if let Some(coder) = t.worker.agent.clone().filter(|a| !kept.contains(a)) {
+                let coder = Seat::coder(&before, t).agent(&before, &t.worker);
+                if let Some(coder) = coder.filter(|a| !kept.contains(a)) {
                     s.retire(lead, coder, false);
                 }
-                for reviewer in t.round().into_iter().flat_map(Round::pending) {
-                    if let Some(agent) = reviewer.worker.agent.clone() {
+                for slot in t.round().into_iter().flat_map(Round::pending) {
+                    if let Some(agent) = Seat::reviewer(&before, t, slot.provider).agent(&before, &slot.worker) {
                         s.retire(lead, agent, true);
                     }
                 }
@@ -369,7 +389,7 @@ impl Coordinator {
 
     pub async fn propose_start(&self, lead: &str, feature: &str) -> Result<Approval> {
         self.check_isolation()?;
-        let question = self
+        let (question, target) = self
             .store
             .read(|s| {
                 let f = owned(s, lead, feature)?;
@@ -381,15 +401,15 @@ impl Coordinator {
                     }
                 }
                 let reviewers: Vec<_> = f.reviewers.iter().map(|r| r.to_string()).collect();
-                let target = &s.lead(lead)?.target;
+                let target = s.lead(lead)?.target.clone();
                 q += &format!(
                     "\n\n{} review every commit. Finished work is merged into {target}.",
                     reviewers.join(", ")
                 );
-                anyhow::Ok(q)
+                anyhow::Ok((q, target))
             })
             .await?;
-        self.propose(lead, Action::Start { feature: feature.into() }, question).await
+        self.propose(lead, Action::Start { feature: feature.into(), target }, question).await
     }
 
     /// The commit of a task that may be merged right now.
@@ -418,6 +438,9 @@ impl Coordinator {
         let minor = t.open_minor().len();
         if minor > 0 {
             question += &format!("\nMinor findings not acted on: {minor}.");
+        }
+        if !t.mail.is_empty() {
+            question += &format!("\nMessages from other coders that its coder hasn't seen: {}.", t.mail.len());
         }
         for f in &t.findings {
             if let FindingStatus::Waived { reason } = &f.status {
@@ -476,7 +499,7 @@ impl Coordinator {
             return Ok(format!("The person said no to question {id}."));
         }
         match approval.action {
-            Action::Start { feature } => {
+            Action::Start { feature, .. } => {
                 Ok(format!("{feature} has started. Messages arrive here when something needs you."))
             }
             Action::Merge { feature, task, commit, target } => {
@@ -484,10 +507,7 @@ impl Coordinator {
                 let this = self.clone();
                 tokio::spawn(async move { this.merge(&approval.lead, &feature, &task, &commit, &target).await }).await?
             }
-            Action::Waive { task, finding, .. } => Ok(format!(
-                "{finding} is accepted as it is. If {task} was already sent back and nothing else has to change, tell \
-                 its coder to call report again."
-            )),
+            Action::Waive { finding, .. } => Ok(format!("{finding} is accepted as it is.")),
         }
     }
 
@@ -603,7 +623,7 @@ impl Coordinator {
                 let f = s.feature(feature)?.clone();
                 let text = prompts::changes(&send, note, &mail);
                 board_view::changes_requested(s, &f, &Seat::coder(&f, f.task(task)?), text.clone());
-                s.tell(Recipient::Agent(agent), text);
+                s.tell(Recipient::Coder(agent), text);
                 Ok(send.len())
             })
             .await?;
@@ -633,10 +653,10 @@ impl Coordinator {
                 ReviewFolder(running.path.clone()).clear_question();
             } else {
                 let decision = question.map_or_else(|| text.into(), |q| format!("Asked \"{q}\": {text}"));
-                s.feature_mut(feature)?.task_mut(&seat.task)?.decisions.push(decision);
+                s.feature_mut(feature)?.task_mut(&seat.task)?.decide(decision);
                 board_view::told(s, &f, &seat, text, answered);
             }
-            s.tell(Recipient::Agent(running), prompts::answer(text));
+            s.tell(seat.recipient(running), prompts::answer(text));
             Ok(())
         })
         .await?;
@@ -675,22 +695,21 @@ impl Coordinator {
     pub async fn post(&self, who: &CoderId, text: &str, to: Option<&str>) -> Result<String> {
         ensure!(!text.trim().is_empty(), "the message is empty");
         let (f, me) = self.coder_task(who).await?;
-        let note = prompts::relayed(&who.task, text);
         self.change(|s| {
             let mut others = f.tasks.iter().filter(|t| t.key != who.task && t.worker.agent.is_some());
             let to = match to {
                 Some(LEAD) => {
-                    s.tell_lead(&f.lead, note);
+                    s.tell_lead(&f.lead, prompts::relayed(&who.task, text));
                     Some(LEAD.to_string())
                 }
                 Some(key) => {
                     let other = others.find(|t| t.key == key);
                     let other = other.with_context(|| format!("there is no other coder called {key} right now"))?;
-                    tell_coder(s, &f.id, other, note)?;
+                    tell_coder(s, &f, other, &who.task, text)?;
                     Some(Seat::coder(&f, other).profile())
                 }
                 None => {
-                    others.try_for_each(|t| tell_coder(s, &f.id, t, note.clone()))?;
+                    others.try_for_each(|t| tell_coder(s, &f, t, &who.task, text))?;
                     None
                 }
             };
@@ -766,7 +785,7 @@ impl Coordinator {
 
     /// What runs and what waits for the person: for one lead, or for all.
     pub async fn status(&self, lead: Option<&str>) -> Value {
-        let problem = self.board_problem.lock().unwrap().clone();
+        let problem = self.board_problem.lock().unwrap().as_ref().map(|p| p.why.clone());
         self.store
             .read(|s| {
                 let mut needs: Vec<String> = vec![];

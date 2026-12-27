@@ -55,6 +55,13 @@ pub struct AgentRef {
     pub path: PathBuf,
 }
 
+impl AgentRef {
+    /// One that may have been started, though the coordinator never heard.
+    pub fn named(name: String) -> AgentRef {
+        AgentRef { id: name.clone(), name, path: PathBuf::new() }
+    }
+}
+
 /// Somebody at work on a task: its coder, or a reviewer of one commit.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Worker {
@@ -63,6 +70,10 @@ pub struct Worker {
     /// What it asked, until the lead answers.
     pub question: Option<String>,
     pub watch: Watch,
+    /// How often another one had to take over.
+    pub replaced: u32,
+    /// Ends the name of one that took over, so that its folder can't be guessed.
+    pub suffix: String,
 }
 
 /// How a worker is doing. Reset whenever somebody writes to it.
@@ -512,12 +523,23 @@ impl Task {
     /// findings were sent back, and all were accepted since. Returns whether that was so.
     pub fn settle(&mut self, head: &str) -> bool {
         let reviewed = self.round().is_some_and(|r| r.commit == head);
-        let settled =
-            self.phase == Phase::Coding && reviewed && !self.more_to_change && self.open_blockers().is_empty();
+        let settled = reviewed && self.is_settled();
         if settled {
             self.phase = Phase::Reviewed;
         }
         settled
+    }
+
+    /// Notes what the lead told the coder. After that, work that was reviewed isn't finished.
+    pub fn decide(&mut self, decision: String) {
+        self.decisions.push(decision);
+        self.more_to_change = true;
+    }
+
+    /// Whether the coder has nothing left to change in what was reviewed.
+    pub fn is_settled(&self) -> bool {
+        let open = self.more_to_change || !self.open_blockers().is_empty();
+        self.phase == Phase::Coding && !self.rounds.is_empty() && !open
     }
 
     /// The open blocking finding with this id.
@@ -566,7 +588,7 @@ pub struct Lead {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Action {
-    Start { feature: String },
+    Start { feature: String, target: String },
     Merge { feature: String, task: String, commit: String, target: String },
     Waive { feature: String, task: String, finding: String, reason: String },
 }
@@ -574,7 +596,7 @@ pub enum Action {
 impl Action {
     pub fn feature(&self) -> &str {
         match self {
-            Action::Start { feature } | Action::Merge { feature, .. } | Action::Waive { feature, .. } => feature,
+            Action::Start { feature, .. } | Action::Merge { feature, .. } | Action::Waive { feature, .. } => feature,
         }
     }
 }
@@ -651,7 +673,16 @@ pub struct QueuedOp {
 pub enum Recipient {
     /// Whichever agent leads now.
     Lead(String),
-    Agent(AgentRef),
+    Coder(AgentRef),
+    /// Not opened again once its tab is closed, because Termic would work out its sandbox anew, from
+    /// a folder it could have changed.
+    Reviewer(AgentRef),
+}
+
+impl Recipient {
+    pub fn is(&self, other: &AgentRef) -> bool {
+        matches!(self, Recipient::Coder(agent) | Recipient::Reviewer(agent) if agent == other)
+    }
 }
 
 /// A message to type to an agent, kept until it has been delivered.
@@ -726,8 +757,7 @@ impl State {
     /// Puts an agent on the list to stop. `reviewer` agents work in a worktree the coordinator
     /// made.
     pub fn retire(&mut self, lead: &str, agent: AgentRef, reviewer: bool) {
-        let to = Recipient::Agent(agent.clone());
-        self.letters.retain(|l| l.to != to);
+        self.letters.retain(|l| !l.to.is(&agent));
         let repo = self.lead(lead).ok().map(|l| l.repo.clone());
         self.retired.push(Retired { agent, lead: lead.into(), review_of: repo.filter(|_| reviewer), attempts: 0 });
     }
@@ -735,6 +765,10 @@ impl State {
     /// Whether the plan still allows this, as far as the state can tell.
     pub fn check(&self, action: &Action) -> Result<()> {
         let f = self.feature(action.feature())?;
+        if let Action::Start { target, .. } | Action::Merge { target, .. } = action {
+            let now = &self.lead(&f.lead)?.target;
+            ensure!(now == target, "work is merged into {now} now, and the question was about {target}");
+        }
         if let Action::Start { .. } = action {
             ensure!(f.state == FeatureState::Draft, "{} has already started or was cancelled", f.id);
             return Ok(());
@@ -742,11 +776,7 @@ impl State {
         ensure!(f.state == FeatureState::Running, "{} isn't running", f.id);
         match action {
             Action::Start { .. } => Ok(()),
-            Action::Merge { task, commit, target, .. } => {
-                let now = &self.lead(&f.lead)?.target;
-                ensure!(now == target, "work is merged into {now} now, and the question was about {target}");
-                f.task(task)?.merge_gate(commit, true).map(drop)
-            }
+            Action::Merge { task, commit, .. } => f.task(task)?.merge_gate(commit, true).map(drop),
             Action::Waive { task, finding, reason, .. } => f.task(task)?.clone().waive(finding, reason),
         }
     }

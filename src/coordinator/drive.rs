@@ -5,10 +5,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 
 use super::seat::Seat;
-use super::{COORDINATOR, Coordinator, ask, board_view, fresh_watch, new_token, now, token_sha};
+use super::{COORDINATOR, Coordinator, ask, board_view, fresh_watch, new_token, new_uid, now, token_sha};
 use crate::git;
 use crate::model::{
     AgentRef, Feature, FeatureState, Lead, Phase, Provider, Recipient, Retired, State, Task, Watch, Worker,
@@ -122,16 +122,24 @@ impl Coordinator {
     // Starting.
 
     async fn start(&self, seat: &Seat) -> Result<()> {
-        match self.try_start(seat).await {
+        let place = self.store.read(|s| {
+            let f = s.feature(&seat.feature).ok()?;
+            Some((f.lead.clone(), AgentRef::named(seat.agent_name(f, seat.find(s)?))))
+        });
+        let Some((lead, unheard)) = place.await else { return Ok(()) };
+        match self.try_start(seat, &unheard.name).await {
             Ok(()) => Ok(()),
             Err(e) => {
                 let why = format!("couldn't be started: {e:#}");
                 self.store
                     .update(|s| {
-                        if let Some(w) = seat.find_mut(s) {
-                            w.watch.attempts += 1;
-                            w.watch.since = now();
-                        }
+                        let Some(w) = seat.find_mut(s) else {
+                            // The plan was cancelled in the meantime. It may have started all the same.
+                            s.retire(&lead, unheard, seat.reviewer.is_some());
+                            return Ok(());
+                        };
+                        w.watch.attempts += 1;
+                        w.watch.since = now();
                         set_attention(s, seat, Some(why))
                     })
                     .await
@@ -139,7 +147,7 @@ impl Coordinator {
         }
     }
 
-    async fn try_start(&self, seat: &Seat) -> Result<()> {
+    async fn try_start(&self, seat: &Seat, name: &str) -> Result<()> {
         let (f, t, lead) = self
             .store
             .read(|s| {
@@ -148,22 +156,29 @@ impl Coordinator {
             })
             .await?;
         // It may be there already, if the coordinator went down just after starting it.
-        let name = seat.agent_name(&f);
-        let agent = match self.runner.find(&name).await? {
+        let agent = match self.runner.find(name).await? {
             Some(found) => found.agent,
             None => {
                 let spec = match seat.reviewer {
-                    None => self.coder_spec(name, &f, &t, &lead).await?,
-                    Some(provider) => self.reviewer_spec(name, &f, &t, &lead, provider).await?,
+                    None => self.coder_spec(name.into(), &f, &t, &lead).await?,
+                    Some(provider) => self.reviewer_spec(name.into(), &f, &t, &lead, provider).await?,
                 };
                 self.runner.start(&spec).await?
             }
         };
+        if seat.reviewer.is_some() && !self.runner.is_sandboxed(&agent).await? {
+            self.runner.stop(&agent).await?;
+            bail!(
+                "Termic didn't use its own sandbox. If this project runs in Docker by default, turn that off in the \
+                 project's settings in Termic"
+            );
+        }
         self.store
             .update(|s| {
                 match seat.find_mut(s) {
                     Some(worker) => {
-                        *worker = Worker { agent: Some(agent), question: None, watch: fresh_watch() };
+                        worker.agent = Some(agent);
+                        worker.watch = fresh_watch();
                         board_view::taken(s, seat);
                         if seat.reviewer.is_none() {
                             board_view::say(s, &f, COORDINATOR, None, format!("{} works on {}.", t.coder, t.key));
@@ -253,7 +268,9 @@ impl Coordinator {
             let outcome = match outcome {
                 Ok(outcome) => Ok(outcome),
                 Err(e) => match self.runner.find(&agent.id).await {
-                    Ok(None) if seat.reviewer.is_some() => return self.vacate(seat, &agent).await,
+                    Ok(found) if seat.reviewer.is_some() && found.as_ref().is_none_or(|f| !f.open) => {
+ return self.replace(seat, agent).await;
+ }
                     Ok(None) => Err(
                         "was archived in Termic. Its branch is still there. To go on, cancel the plan and draft a new one"
                             .to_string(),
@@ -299,13 +316,14 @@ impl Coordinator {
             .await
     }
 
-    /// Empties a seat whose agent is gone, so that a new one is started.
-    async fn vacate(&self, seat: &Seat, gone: &AgentRef) -> Result<()> {
+    /// Has another reviewer take over from one that is gone.
+    async fn replace(&self, seat: &Seat, gone: AgentRef) -> Result<()> {
         self.change(|s| {
-            let to = Recipient::Agent(gone.clone());
-            s.letters.retain(|l| l.to != to);
-            if let Some(worker) = seat.find_mut(s) {
-                *worker = Worker::default();
+            let lead = s.feature(&seat.feature)?.lead.clone();
+            if let Some(w) = seat.find_mut(s) {
+                let watch = Watch { since: now(), attempts: w.replaced, attention: None };
+                *w = Worker { replaced: w.replaced + 1, suffix: format!("-{}", new_uid()), watch, ..Worker::default() };
+                s.retire(&lead, gone, true);
             }
             Ok(())
         })
@@ -317,7 +335,7 @@ impl Coordinator {
             if let Some(w) = seat.find_mut(s) {
                 w.watch.attempts += 1;
                 w.watch.since = now();
-                s.tell(Recipient::Agent(agent), text);
+                s.tell(seat.recipient(agent), text);
             }
             Ok(())
         })
@@ -380,7 +398,7 @@ impl Coordinator {
                 .store
                 .read(|s| {
                     let agent = match to {
-                        Recipient::Agent(agent) => Some(agent.clone()),
+                        Recipient::Coder(agent) | Recipient::Reviewer(agent) => Some(agent.clone()),
                         Recipient::Lead(id) => s.lead(id).ok().and_then(|l| l.agent.clone()),
                     };
                     Some((s.letters.iter().find(|l| l.to == *to)?.text.clone(), agent))
@@ -388,7 +406,7 @@ impl Coordinator {
                 .await;
             let Some((text, agent)) = next else { return Ok(()) };
             let sent = match agent {
-                Some(agent) => self.runner.send(&agent.id, &text).await,
+                Some(agent) => self.runner.send(&agent.id, &text, !matches!(to, Recipient::Reviewer(_))).await,
                 None => Err(anyhow::anyhow!("no lead is running")),
             };
             if let Err(e) = sent {
@@ -414,38 +432,42 @@ impl Coordinator {
 
     async fn stop(&self, retired: &Retired) -> Result<()> {
         let result = self.try_stop(retired).await;
-        if let Err(e) = &result {
-            tracing::warn!("couldn't stop {}: {e:#}", retired.agent.name);
-            tokio::time::sleep(self.pause()).await;
-        }
+        let attempts = retired.attempts + 1;
         self.store
             .update(|s| {
                 let Some(i) = s.retired.iter().position(|r| r.agent == retired.agent) else { return Ok(()) };
-                s.retired[i].attempts += 1;
-                match result {
-                    Err(e) if s.retired[i].attempts >= STOP_ATTEMPTS => {
-                        let text = format!("The Termic tab {} is still open: {e:#}.", retired.agent.name);
-                        s.tell_lead(&retired.lead, prompts::notice(&text));
+                match &result {
+                    Ok(()) => drop(s.retired.remove(i)),
+                    Err(e) => {
+                        tracing::warn!("couldn't stop {}: {e:#}", retired.agent.name);
+                        s.retired[i].attempts = attempts;
+                        if attempts == STOP_ATTEMPTS {
+                            let tab = &retired.agent.name;
+                            let text = format!("The Termic tab {tab} can't be closed yet: {e:#}. It is tried again.");
+                            s.tell_lead(&retired.lead, prompts::notice(&text));
+                        }
                     }
-                    Err(_) => return Ok(()),
-                    Ok(()) => {}
                 }
-                s.retired.remove(i);
                 Ok(())
             })
-            .await
+            .await?;
+        if result.is_err() {
+            tokio::time::sleep(self.pause() * LONG.min(attempts)).await;
+        }
+        Ok(())
     }
 
     async fn try_stop(&self, retired: &Retired) -> Result<()> {
         let agent = &retired.agent;
-        if retired.review_of.is_none() && agent.path.exists() {
+        if retired.review_of.is_none()
+            && let Some(found) = self.runner.find(&agent.id).await?
+            && found.agent.path.exists()
+        {
             // Stopping it deletes its worktree.
-            ensure!(git::is_clean(&agent.path).await?, "{} has uncommitted work", agent.path.display());
+            let path = &found.agent.path;
+            ensure!(git::is_clean(path).await?, "{} has uncommitted work", path.display());
         }
-        if let Err(e) = self.runner.stop(agent).await {
-            // Somebody may have archived it by hand.
-            ensure!(self.runner.find(&agent.id).await?.is_none(), e);
-        }
+        self.runner.stop(agent).await?;
         if let Some(repo) = &retired.review_of {
             git::remove_review_copy(repo, &self.review_folder(&agent.name)).await?;
         }

@@ -61,6 +61,8 @@ impl TermicRunner {
         let mut command = Command::new(&self.command);
         command
             .args(args)
+            // The person may have quit it on purpose.
+            .arg("--no-launch")
             .envs(self.env.iter().map(|(k, v)| (k, v)))
             // The coordinator may itself run in a Termic tab. Its agents aren't that tab's.
             .env_remove("TERMIC_TASK_ID")
@@ -190,18 +192,7 @@ impl AgentRunner for TermicRunner {
             args.extend(["--project".into(), self.project(&spec.repo).await?]);
         }
         let answer = self.check(Some(&spec.repo), &args, Some(&plain(&spec.prompt))).await?;
-        let agent = agent_ref(&answer["task"])?;
-        if spec.sandboxed && self.isolates() {
-            let status = self.check(None, &strings(&["status", &agent.id, "--json"]), None).await?;
-            if status["task"]["sandbox"] != "enforce" {
-                self.stop(&agent).await?;
-                bail!(
-                    "Termic didn't use its own sandbox. If this project runs in Docker by default, turn that off in \
-                     the project's settings in Termic"
-                );
-            }
-        }
-        Ok(agent)
+        agent_ref(&answer["task"])
     }
 
     async fn find(&self, agent: &str) -> Result<Option<Found>> {
@@ -212,15 +203,14 @@ impl AgentRunner for TermicRunner {
         Ok(Some(Found { agent: agent_ref(task)?, open: task["work_state"] != "inactive" }))
     }
 
-    async fn send(&self, agent: &str, text: &str) -> Result<()> {
+    async fn send(&self, agent: &str, text: &str, reopen: bool) -> Result<()> {
         ensure!(!text.trim().is_empty(), "there is nothing to send");
         let text = &plain(text);
         let send = async |how: &str| {
             self.run(None, &strings(&["send", agent, how, "--json", "-p", "-"]), Some(text), COMMAND_LIMIT).await
         };
         let mut a = send("--queue").await?;
-        if a.code != 0 && a.code != NOT_RUNNING {
-            // Nothing runs in the tab any more: bring the conversation back.
+        if a.code != 0 && a.code != NOT_RUNNING && reopen {
             let resumed = send("--resume").await?;
             if resumed.code == 0 {
                 a = resumed;
@@ -243,7 +233,16 @@ impl AgentRunner for TermicRunner {
     async fn stop(&self, agent: &AgentRef) -> Result<()> {
         // First, because an agent without its token can do nothing more here.
         let _ = std::fs::remove_file(token_file(&self.tokens, &agent.name));
-        self.check(None, &strings(&["archive", &agent.id, "--yes", "--json"]), None).await.map(drop)
+        let Some(found) = self.find(&agent.id).await? else { return Ok(()) };
+        self.check(None, &strings(&["archive", &found.agent.id, "--yes", "--json"]), None).await.map(drop)
+    }
+
+    async fn is_sandboxed(&self, agent: &AgentRef) -> Result<bool> {
+        if !self.isolates() {
+            return Ok(true);
+        }
+        let answer = self.check(None, &strings(&["status", &agent.id, "--json"]), None).await?;
+        Ok(answer["task"]["sandbox"] == "enforce")
     }
 
     fn isolates(&self) -> bool {

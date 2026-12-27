@@ -2,7 +2,7 @@
 
 use anyhow::{Context, Result};
 
-use crate::model::{Feature, FeatureState, Phase, Provider, Round, State, Task, Worker};
+use crate::model::{AgentRef, Feature, FeatureState, Phase, Provider, Recipient, Round, State, Task, Worker};
 
 /// The coder of a task, or a reviewer of it, for one round.
 #[derive(Debug, Clone)]
@@ -49,9 +49,19 @@ impl Seat {
     }
 
     /// The name of its agent. A coder keeps its agent through all rounds. No task key holds a `_`.
-    pub fn agent_name(&self, f: &Feature) -> String {
+    pub fn agent_name(&self, f: &Feature, w: &Worker) -> String {
         let reviewer = self.reviewer.map(|p| format!("_r{}-{}", self.round, p.slug())).unwrap_or_default();
-        format!("{}-{}{reviewer}-{}", self.feature, self.task, f.uid)
+        format!("{}-{}{reviewer}-{}{}", self.feature, self.task, f.uid, w.suffix)
+    }
+
+    /// The agent that sits here, or one that may have been started though the coordinator never heard.
+    pub fn agent(&self, f: &Feature, w: &Worker) -> Option<AgentRef> {
+        let unheard = || (w.watch.attempts > 0).then(|| AgentRef::named(self.agent_name(f, w)));
+        w.agent.clone().or_else(unheard)
+    }
+
+    pub fn recipient(&self, agent: AgentRef) -> Recipient {
+        if self.reviewer.is_some() { Recipient::Reviewer(agent) } else { Recipient::Coder(agent) }
     }
 
     /// Who sits here, unless the plan has moved on.

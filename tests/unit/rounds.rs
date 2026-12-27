@@ -214,8 +214,11 @@ fn what_the_lead_asked_for_on_top_needs_a_new_commit() {
     let (blocker, nit) = (t.open_blockers()[0].id.clone(), t.open_minor()[0].id.clone());
     let mut with_a_note = t.clone();
     t.request_changes(&[nit], None).unwrap();
+    let mut told_later = with_a_note.clone();
     with_a_note.request_changes(&[], Some("also rename it")).unwrap();
-    for mut t in [t, with_a_note] {
+    told_later.request_changes(&[], None).unwrap();
+    told_later.decide("also rename it".into());
+    for mut t in [t, with_a_note, told_later] {
         t.waive(&blocker, "intended").unwrap();
         assert!(!t.settle(C1), "more than the blocker went back");
         assert!(t.open_round(C1, &ALL).unwrap_err().to_string().contains("new commit"));

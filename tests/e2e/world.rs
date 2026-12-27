@@ -378,7 +378,9 @@ impl Agent {
     pub fn is_archived(&self) {
         let id = self.info["id"].as_str().unwrap();
         let mut c = Command::new(fake_termic());
-        c.args(["archive", id, "--yes", "--json"]).env("FAKE_TERMIC_DIR", &self.root).stdout(Stdio::null());
+        c.args(["archive", id, "--yes", "--json", "--no-launch"])
+            .env("FAKE_TERMIC_DIR", &self.root)
+            .stdout(Stdio::null());
         assert!(c.status().unwrap().success());
     }
     pub fn write(&self, name: &str, text: &str) {

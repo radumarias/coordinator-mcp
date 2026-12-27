@@ -77,7 +77,7 @@ async fn serve(home: PathBuf, config: Config) -> Result<()> {
     let store = Store::open(&home)?;
     let board = Board::new(&config.board.url, None);
     let mut told_to_stop = StopSignals::listen()?;
-    let _board_process = if config.board.start {
+    let board_process = if config.board.start {
         tokio::select! {
             started = start_board(&board, &home) => started?,
             () = told_to_stop.next() => return Ok(()),
@@ -93,11 +93,13 @@ async fn serve(home: PathBuf, config: Config) -> Result<()> {
         .with_context(|| format!("can't listen on {}", config.listen))?;
     tracing::info!("listening on {}, with Board at {}", config.url(), board.url());
     let runner = Arc::new(TermicRunner::new(command, home.join("agents")));
-    let coordinator = Coordinator::new(home.clone(), config, store, board, runner);
+    let for_agents = Board::new(board.url(), None);
+    let coordinator = Coordinator::new(home.clone(), config, store, for_agents, runner);
     let router = server::router(coordinator.clone(), &home)?;
     let result = tokio::select! {
         result = axum::serve(listener, router) => result.context("the server stopped"),
         () = coordinator.clone().run() => Ok(()),
+        () = keep_board(board_process, &board, &home) => Ok(()),
         () = told_to_stop.next() => Ok(()),
     };
     coordinator.finish().await;
@@ -150,6 +152,8 @@ async fn start_board(board: &Board, home: &Path) -> Result<Option<BoardProcess>>
     let child = Command::new("npx")
         .args(["-y", BOARD_PACKAGE, "serve", "--port", &port, "--no-open", "--dir"])
         .arg(home.join("board"))
+        // Its own cache, because Termic's sandbox lets agents write the usual one.
+        .env("npm_config_cache", home.join("npm"))
         .stdin(Stdio::null())
         .stdout(log.try_clone()?)
         .stderr(log)
@@ -168,6 +172,22 @@ async fn start_board(board: &Board, home: &Path) -> Result<Option<BoardProcess>>
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
     bail!("Board didn't start in two minutes. See {}", home.join("board.log").display())
+}
+
+/// Starts Board again whenever the one this program started stops. Never returns.
+async fn keep_board(mut process: Option<BoardProcess>, board: &Board, home: &Path) {
+    while let Some(running) = &mut process {
+        let status = running.0.wait().await;
+        tracing::warn!("Board stopped ({status:?}). Starting it again");
+        process = loop {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            match start_board(board, home).await {
+                Ok(started) => break started,
+                Err(e) => tracing::error!("{e:#}"),
+            }
+        };
+    }
+    std::future::pending().await
 }
 
 /// Shows the question and carries out the answer. A yes has to be typed by a person, so an agent

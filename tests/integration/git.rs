@@ -122,6 +122,11 @@ async fn a_reviewer_gets_a_repository_of_its_own() {
     assert!(!dir.path().join("repo/.git/worktrees/review/logs/HEAD.lock").exists());
     git(&repo, &["fsck", "--strict"]);
 
+    git(&repo, &["worktree", "prune", "--expire", "now"]);
+    std::fs::rename(at.join(".git"), at.join("moved")).unwrap();
+    git(&repo, &["worktree", "prune", "--expire", "now"]);
+    assert_eq!(git(&repo, &["worktree", "list"]).lines().count(), 2, "Termic prunes while others are being made");
+
     git::add_review_copy(&repo, &at, &c, &base).await.expect("a second time, after a restart");
     assert!(!at.join("b.txt").exists());
     git::remove_review_copy(&repo, &at).await.unwrap();
@@ -182,4 +187,31 @@ async fn the_main_checkout_is_found_from_everywhere() {
     let apart = dir.path().join("apart");
     git(dir.path(), &["init", "-q", "-b", "main", "--separate-git-dir", apart.to_str().unwrap(), "other"]);
     assert_eq!(git::checkout(&other).await.unwrap(), (other.canonicalize().unwrap(), Some("main".to_string())));
+}
+
+#[tokio::test]
+async fn a_merge_that_is_already_there_is_not_made_twice() {
+    let dir = tempfile::tempdir().unwrap();
+    let (repo, c) = two_branches(dir.path());
+    let merged = git::merge(&repo, "main", &c, "m").await.unwrap();
+    commit(&repo, "later.txt", "x");
+    let main = git(&repo, &["rev-parse", "main"]);
+    assert_eq!(git::merge(&repo, "main", &c, "m").await.unwrap(), merged);
+    assert_eq!(git(&repo, &["rev-parse", "main"]), main);
+}
+
+#[tokio::test]
+async fn files_in_lfs_are_whole_after_a_merge() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = repo(dir.path());
+    // Stands in for Git LFS, which obeys the same variable.
+    let smudge = "if [ -n \"$GIT_LFS_SKIP_SMUDGE\" ]; then cat; else cat >/dev/null; echo whole; fi";
+    git(&repo, &["config", "filter.large.smudge", &script(dir.path().join("smudge"), smudge)]);
+    git(&repo, &["config", "filter.large.clean", &script(dir.path().join("clean"), "cat >/dev/null; echo pointer")]);
+    commit(&repo, ".gitattributes", "*.bin filter=large\n");
+    git(&repo, &["switch", "-q", "-c", "work"]);
+    let c = commit(&repo, "a.bin", "whole\n");
+    git(&repo, &["switch", "-q", "main"]);
+    git::merge(&repo, "main", &c, "m").await.unwrap();
+    assert_eq!(std::fs::read_to_string(repo.join("a.bin")).unwrap(), "whole\n");
 }

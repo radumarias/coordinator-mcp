@@ -1,8 +1,12 @@
 //! Brings Board up to date with the state: one queued change at a time, in order.
 
-use super::{Coordinator, now};
+use std::collections::BTreeSet;
+use std::time::{Duration, Instant};
+
+use super::{BoardProblem, Coordinator, now};
 use crate::board::{BoardError, Claim, LEASE, NewTask};
-use crate::model::{BoardOp, HeldClaim, LEAD, QueuedOp};
+use crate::model::{BoardOp, FeatureState, HeldClaim, LEAD, QueuedOp};
+use crate::prompts;
 
 /// What a change taught us about Board.
 enum Learned {
@@ -21,11 +25,7 @@ impl Coordinator {
             let learned = match self.apply(&id, op.clone()).await {
                 Ok(learned) => learned,
                 Err(BoardError::Unavailable(why)) => {
-                    let mut last = self.board_problem.lock().unwrap();
-                    if last.as_ref() != Some(&why) {
-                        tracing::warn!("Board can't be reached: {why}");
-                        *last = Some(why);
-                    }
+                    self.board_is_away(why).await;
                     return;
                 }
                 Err(e @ BoardError::Refused { .. }) => {
@@ -57,6 +57,33 @@ impl Coordinator {
             }
         }
         *self.board_problem.lock().unwrap() = None;
+    }
+
+    /// Notes that Board can't be reached. When that lasts, the leads with work under way hear of it.
+    async fn board_is_away(&self, why: String) {
+        let lasts = {
+            let mut problem = self.board_problem.lock().unwrap();
+            let p = problem.get_or_insert_with(|| {
+                tracing::warn!("Board can't be reached: {why}");
+                BoardProblem { why: String::new(), since: Instant::now(), leads_know: false }
+            });
+            p.why = why.clone();
+            let lasts = !p.leads_know && p.since.elapsed() >= Duration::from_millis(self.config.timing.nudge_ms);
+            p.leads_know |= lasts;
+            lasts
+        };
+        if lasts {
+            let told = self.store.update(|s| {
+                let running = s.features.iter().filter(|f| f.state == FeatureState::Running);
+                let leads: BTreeSet<_> = running.map(|f| f.lead.clone()).collect();
+                let text = format!("Board can't be reached, so no new agent starts until it is back: {why}");
+                leads.iter().for_each(|l| s.tell_lead(l, prompts::notice(&text)));
+                Ok(())
+            });
+            if let Err(e) = told.await {
+                tracing::error!("{e:#}");
+            }
+        }
     }
 
     /// Board's id for one of our keys.

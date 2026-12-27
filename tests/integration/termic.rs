@@ -47,7 +47,7 @@ async fn an_agent_is_started_messaged_waited_for_and_stopped() {
     std::fs::write(&state, "unknown").unwrap();
     assert!(r.wait(&a.id, Duration::from_secs(5)).await.is_err());
 
-    r.send(&a.id, "- a note\nwith two lines").await.unwrap();
+    r.send(&a.id, "- a note\nwith two lines", true).await.unwrap();
     let inbox = std::fs::read_to_string(dir.path().join(format!("termic/{}.inbox", a.id))).unwrap();
     assert!(inbox.contains("- a note\\nwith two lines"), "{inbox}");
 
@@ -67,9 +67,10 @@ async fn an_agent_started_before_a_crash_is_found_again() {
     assert_eq!(r.find(&a.id).await.unwrap().unwrap().agent, a, "also by its id");
     std::fs::write(dir.path().join(format!("termic/{}.state", a.id)), "inactive").unwrap();
     assert!(!r.find("f1-api").await.unwrap().unwrap().open, "its tab was closed");
-    r.send(&a.id, "are you there?").await.expect("a message opens it again");
+    assert!(r.send(&a.id, "are you there?", false).await.is_err());
+    r.send(&a.id, "are you there?", true).await.expect("a message opens it again");
     assert!(r.find("f1-api").await.unwrap().unwrap().open);
-    r.send(&a.id, "x\u{1b}[201~\u{3}\u{9b}y\n\tz").await.unwrap();
+    r.send(&a.id, "x\u{1b}[201~\u{3}\u{9b}y\n\tz", true).await.unwrap();
     let inbox = std::fs::read_to_string(dir.path().join(format!("termic/{}.inbox", a.id))).unwrap();
     assert!(inbox.contains(r"x[201~y\n\tz"), "nothing that acts as a key press gets through: {inbox}");
 }
@@ -98,14 +99,14 @@ async fn a_reviewer_opens_in_the_folder_that_was_prepared() {
     let review = StartSpec { place: Place::Existing { path: path.clone() }, sandboxed: true, ..spec(&repo) };
     let a = r.start(&review).await.unwrap();
     assert_eq!(a.path, path);
+    assert!(r.is_sandboxed(&a).await.unwrap());
     r.stop(&a).await.unwrap();
     assert!(!path.exists());
 
-    if r.isolates() {
-        coordinator_mcp::git::add_review_copy(&repo, &path, &c, &c).await.unwrap();
-        std::fs::write(dir.path().join("termic/docker-by-default"), "").unwrap();
-        let err = format!("{:#}", r.start(&review).await.unwrap_err());
-        assert!(err.contains("Docker"), "{err}");
-        assert!(r.find("f1-api").await.unwrap().is_none(), "it doesn't stay open");
-    }
+    coordinator_mcp::git::add_review_copy(&repo, &path, &c, &c).await.unwrap();
+    std::fs::write(dir.path().join("termic/docker-by-default"), "").unwrap();
+    let a = r.start(&review).await.unwrap();
+    assert_eq!(r.is_sandboxed(&a).await.unwrap(), !r.isolates(), "where there is no sandbox, none can be missing");
+    r.stop(&a).await.unwrap();
+    r.stop(&a).await.expect("already archived is fine");
 }

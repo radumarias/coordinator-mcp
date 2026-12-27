@@ -66,11 +66,15 @@ pub trait AgentRunner: Send + Sync {
     /// The agent with this id or name, unless it was never started or is archived. A person can
     /// change its name.
     async fn find(&self, agent: &str) -> Result<Option<Found>>;
-    /// Types a message to the agent once it has finished its current step.
-    async fn send(&self, agent: &str, text: &str) -> Result<()>;
+    /// Types a message to the agent once it has finished its current step. `reopen` brings back one
+    /// whose tab was closed.
+    async fn send(&self, agent: &str, text: &str, reopen: bool) -> Result<()>;
     async fn wait(&self, agent: &str, limit: Duration) -> Result<WaitOutcome>;
-    /// Stops the agent and removes its worktree and token. Its branch stays.
+    /// Stops the agent and removes its worktree and token. Its branch stays. One that is already
+    /// archived is fine.
     async fn stop(&self, agent: &AgentRef) -> Result<()>;
+    /// Whether this agent runs in the sandbox, where there is one.
+    async fn is_sandboxed(&self, agent: &AgentRef) -> Result<bool>;
     /// Whether `sandboxed` keeps agents out of each other's folders on this machine.
     fn isolates(&self) -> bool;
 }

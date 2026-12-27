@@ -511,8 +511,7 @@ async fn a_reviewer_that_was_archived_starts_again_and_a_coder_is_reported() {
     let codex = w.agent("f1-api_r1-codex").await;
     codex.is_archived();
     eventually("another Codex reviewer", async || {
-        let mut all = w.agents().into_iter();
-        all.find(|a| a.name() == codex.name() && a.info["id"] != codex.info["id"])
+        w.agents().into_iter().find(|a| a.name().starts_with("f1-api_r1-codex") && a.info["id"] != codex.info["id"])
     })
     .await;
     w.all_approve("f1-api", 1, &c, &[]).await;
@@ -536,6 +535,7 @@ async fn a_finding_accepted_after_it_was_sent_back_needs_no_new_round() {
     lead.call("request_changes", json!({"feature": f, "task": "api"})).await.unwrap();
     let waive = json!({"feature": f, "task": "api", "finding": id, "reason": "Intended"});
     lead.call("waive_finding", waive).await.unwrap();
+    agent.told("call report again").await;
     coder.call("report", json!({"status": "done", "summary": "Nothing to change"})).await.unwrap();
     lead.call("merge", json!({"feature": f, "task": "api"})).await.unwrap();
     assert!(w.main_has("a.rs"));
@@ -562,17 +562,28 @@ async fn a_question_names_the_branch_it_was_asked_for() {
 }
 
 #[tokio::test]
-async fn an_agent_whose_tab_was_closed_is_brought_back() {
+async fn a_closed_coder_is_brought_back_and_a_closed_reviewer_replaced() {
     let w = World::new().await;
     let lead = w.lead(Person::Approves, Protocol::Current).await;
     let f = w.started(&lead, &[("api", &[])]).await;
     let (agent, coder) = w.coder("f1-api").await;
+    agent.closes();
+    agent.told("report").await;
     let c = w.finish(&agent, &coder, "a.rs", "1").await;
     let codex = w.agent("f1-api_r1-codex").await;
     codex.closes();
-    codex.told("REVIEW.json").await;
-    assert_eq!(w.agent("f1-api_r1-codex").await.info["id"], codex.info["id"], "the same one, with its work");
-    w.all_approve("f1-api", 1, &c, &[]).await;
+    // Termic would work out its sandbox again, from files it could have changed.
+    let next = eventually("another Codex reviewer", async || {
+        w.agents().into_iter().find(|a| a.name().starts_with("f1-api_r1-codex") && a.info["id"] != codex.info["id"])
+    })
+    .await;
+    assert_ne!(next.path(), codex.path());
+    assert!(codex.inbox().is_empty());
+    eventually("the first one to go", async || (!codex.path().exists()).then_some(())).await;
+    next.write("REVIEW.json", &approve(&c, &[]).to_string());
+    next.stops();
+    w.review("f1-api", 1, "claude", approve(&c, &[])).await;
+    w.review("f1-api", 1, "antigravity", approve(&c, &[])).await;
     w.reviews(&lead, &f, "api").await;
 }
 
@@ -591,8 +602,6 @@ async fn renaming_a_tab_changes_nothing() {
     let c = w.finish(&agent, &coder, "a.rs", "1").await;
     let codex = w.agent("f1-api_r1-codex").await;
     codex.is_renamed("Codex looks at it");
-    codex.closes();
-    codex.told("REVIEW.json").await;
     codex.write("REVIEW.json", &approve(&c, &[]).to_string());
     codex.stops();
     w.review("f1-api", 1, "claude", approve(&c, &[])).await;
@@ -736,6 +745,7 @@ async fn a_message_to_a_coder_under_review_comes_with_the_next_changes() {
     let (_, ui_mcp) = w.coder("f1-ui").await;
     let c = w.finish(&api, &api_mcp, "a.rs", "1").await;
     ui_mcp.call("post", json!({"text": "The field is userId now", "to": "api"})).await.unwrap();
+    w.agent("coord-lead").await.told("userId now").await;
     w.all_approve("f1-api", 1, &c, &[]).await;
     w.reviews(&lead, &f, "api").await;
     assert!(api.inbox().is_empty(), "its work is under review");
@@ -757,4 +767,95 @@ async fn the_tab_of_a_stuck_reviewer_is_named() {
     assert!(note.contains(codex.name()), "{note}");
     let status = lead.json("status", json!({})).await;
     assert_eq!(status["features"][0]["tasks"][0]["reviews"]["codex"]["tab"], codex.name(), "{status}");
+}
+
+#[tokio::test]
+async fn a_new_lead_hears_that_work_is_under_way() {
+    let w = World::new().await;
+    let lead = w.lead(Person::Approves, Protocol::Current).await;
+    assert!(!w.agent("coord-lead").await.prompt().contains("under way"));
+    w.started(&lead, &[("api", &[])]).await;
+    w.agent("coord-lead").await.is_archived();
+    w.lead(Person::Approves, Protocol::Current).await;
+    assert!(w.agent("coord-lead").await.prompt().contains("under way"));
+}
+
+#[tokio::test]
+async fn a_plan_is_approved_for_the_branch_it_names() {
+    let w = World::new().await;
+    let lead = w.lead(Person::CannotBeAsked, Protocol::Current).await;
+    let task = json!({"key": "api", "title": "A", "instructions": "I"});
+    let plan = lead.json("draft_plan", json!({"title": "T", "request": "R", "tasks": [task]})).await;
+    let start = json!({"feature": plan["feature"]});
+    assert!(lead.call("start_plan", start.clone()).await.unwrap().contains("coord approve 1"));
+    w.agent("coord-lead").await.is_archived();
+    git(&w.repo, &["switch", "-q", "-c", "release"]);
+    let lead = w.lead(Person::Approves, Protocol::Current).await;
+    lead.call("start_plan", start).await.unwrap();
+    assert!(lead.chat.asked.lock().unwrap()[0].contains("into release"));
+}
+
+#[tokio::test]
+async fn an_agent_that_started_unnoticed_is_stopped_with_its_plan() {
+    let mut w = World::new().await;
+    let lead = w.lead(Person::Approves, Protocol::Current).await;
+    let f = w.started(&lead, &[("api", &[])]).await;
+    w.coder("f1-api").await;
+    w.kill_daemon();
+    let mut saved = w.saved();
+    let worker = &mut saved["features"][0]["tasks"][0]["worker"];
+    worker["agent"] = json!(null);
+    // Its next try is far away.
+    worker["watch"] = json!({"since": 4_000_000_000_000u64, "attempts": 1, "attention": null});
+    std::fs::write(w.home().join("state.json"), saved.to_string()).unwrap();
+    w.start_daemon().await;
+    let lead = w.connect(&w.agent("coord-lead").await, Person::Approves, Protocol::Current).await;
+    lead.call("cancel_plan", json!({"feature": f})).await.unwrap();
+    w.gone("f1-api").await;
+}
+
+#[tokio::test]
+async fn agents_are_stopped_once_termic_is_back() {
+    let w = World::new().await;
+    let lead = w.lead(Person::Approves, Protocol::Current).await;
+    let f = w.started(&lead, &[("api", &[])]).await;
+    w.agent("f1-api").await;
+    let closed = w.dir.path().join("termic/app-not-running");
+    std::fs::write(&closed, "").unwrap();
+    lead.call("cancel_plan", json!({"feature": f})).await.unwrap();
+    // More tries than it takes to tell the lead.
+    eventually("some tries", async || (w.saved()["retired"][0]["attempts"].as_u64()? > 5).then_some(())).await;
+    std::fs::remove_file(&closed).unwrap();
+    w.gone("f1-api").await;
+}
+
+#[tokio::test]
+async fn a_board_that_stops_is_started_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let cli = support::root().join("tests/board/node_modules/@vercel/board/dist/cli.mjs");
+    let pid = dir.path().join("pid");
+    let npx = format!("shift 2\nnode '{}' \"$@\" &\necho $! > '{}'\nwait $!", cli.display(), pid.display());
+    let (mut coord, listen, board) = coord_with_npx(dir.path(), &npx);
+    let up = async |port: u16| tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_ok();
+    eventually("the coordinator", async || up(listen).await.then_some(())).await;
+    let first = std::fs::read_to_string(&pid).unwrap();
+    assert!(signal("-KILL", first.trim()));
+    eventually("another Board", async || {
+        (std::fs::read_to_string(&pid).ok()? != first && up(board).await).then_some(())
+    })
+    .await;
+    assert!(signal("-TERM", &coord.id().to_string()));
+    assert!(coord.wait().unwrap().success());
+    eventually("Board to stop", async || (!up(board).await).then_some(())).await;
+}
+
+#[tokio::test]
+async fn the_lead_hears_when_board_stays_away() {
+    let mut w = World::new().await;
+    let lead = w.lead(Person::Approves, Protocol::Current).await;
+    w.started(&lead, &[("api", &[])]).await;
+    let (agent, coder) = w.coder("f1-api").await;
+    w.board.stop();
+    w.finish(&agent, &coder, "a.rs", "1").await;
+    w.agent("coord-lead").await.told("Board can't be reached").await;
 }

@@ -27,15 +27,14 @@ impl From<anyhow::Error> for MergeError {
 async fn run(dir: &Path, args: &[&str]) -> Result<Output> {
     Command::new("git")
         .current_dir(dir)
-        // The repository's hooks are for the people who work in it.
-        .args(["-c", "core.hooksPath=/dev/null"])
+        // The repository's hooks are for the people who work in it. A file system monitor is a program
+        // too, and Termic's sandbox lets agents write the person's own git settings.
+        .args(["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"])
         .args(args)
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_INDEX_FILE")
         .env("GIT_TERMINAL_PROMPT", "0")
-        // Files in Git LFS aren't there to copy.
-        .env("GIT_LFS_SKIP_SMUDGE", "1")
         .stdin(Stdio::null())
         // Ctrl-C in the coordinator's terminal must not cut a merge short.
         .process_group(0)
@@ -48,7 +47,10 @@ async fn run(dir: &Path, args: &[&str]) -> Result<Output> {
 async fn git(dir: &Path, args: &[&str]) -> Result<String> {
     let out = run(dir, args).await?;
     if !out.status.success() {
-        bail!("git {} failed: {}", args[0], String::from_utf8_lossy(&out.stderr).trim());
+        // Past the settings that come first.
+        let verb = args.iter().find(|a| a.bytes().all(|b| b.is_ascii_lowercase() || b == b'-') && !a.starts_with('-'));
+        let verb = verb.copied().unwrap_or_default();
+        bail!("git {verb} failed: {}", String::from_utf8_lossy(&out.stderr).trim());
     }
     Ok(String::from_utf8_lossy(&out.stdout).trim_end().to_string())
 }
@@ -98,14 +100,17 @@ pub async fn merge_base(repo: &Path, target: &str, commit: &str) -> Result<Strin
 /// one.
 pub async fn add_review_copy(repo: &Path, path: &Path, commit: &str, base: &str) -> Result<()> {
     remove_review_copy(repo, path).await?;
-    git(repo, &["worktree", "add", "--quiet", "--detach", "--no-checkout", text(path)?, commit]).await?;
+    git(repo, &["worktree", "add", "--quiet", "--detach", "--no-checkout", "--lock", text(path)?, commit]).await?;
+    // The lock keeps it listed while it has no `.git`.
     std::fs::remove_file(path.join(".git"))?;
     let format = git(repo, &["rev-parse", "--show-object-format"]).await?;
     git(path, &["init", "--quiet", "--object-format", &format]).await?;
     let ahead: u32 = git(repo, &["rev-list", "--count", &format!("{base}..{commit}")]).await?.parse()?;
     let depth = (ahead + HISTORY).to_string();
     git(path, &["fetch", "--quiet", "--no-tags", "--depth", &depth, text(repo)?, commit]).await?;
-    git(path, &["checkout", "--quiet", "--detach", commit]).await?;
+    // Files in Git LFS aren't there to copy, so they stay pointers.
+    let no_lfs = ["-c", "filter.lfs.smudge=", "-c", "filter.lfs.process=", "-c", "filter.lfs.required=false"];
+    git(path, &[&no_lfs[..], &["checkout", "--quiet", "--detach", commit]].concat()).await?;
     Ok(())
 }
 
@@ -139,16 +144,22 @@ async fn worktree_of(repo: &Path, branch: &str) -> Result<Option<PathBuf>> {
 /// Merges `commit` into `target` with a merge commit, and returns that.
 ///
 /// The merge is made without touching any files. Then `target` moves to it, along with the files
-/// of the worktree that has it checked out. Uncommitted work there stops it.
+/// of the worktree that has it checked out. Uncommitted work there stops it. A merge that was made
+/// before, just as the coordinator went down, is returned as it is.
 pub async fn merge(repo: &Path, target: &str, commit: &str, message: &str) -> Result<String, MergeError> {
+    let branch = format!("refs/heads/{target}");
+    let old = git(repo, &["rev-parse", "--verify", &branch]).await?;
+    if merge_base(repo, target, commit).await? == commit {
+        let since = git(repo, &["rev-list", "--merges", "--parents", &old, &format!("^{commit}")]).await?;
+        let made = since.lines().filter_map(|l| l.split_once(' ')).find(|(_, parents)| parents.ends_with(commit));
+        return Ok(made.map_or(old, |(merge, _)| merge.into()));
+    }
     let checked_out = worktree_of(repo, target).await?.filter(|dir| dir.exists());
     if let Some(dir) = &checked_out
         && !is_clean(dir).await?
     {
         return Err(MergeError::Dirty(dir.clone()));
     }
-    let branch = format!("refs/heads/{target}");
-    let old = git(repo, &["rev-parse", "--verify", &branch]).await?;
     let merged = merge_commit(repo, &old, commit, message).await?;
     // Both ways refuse when the branch has moved in the meantime.
     let moved = match &checked_out {
