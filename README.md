@@ -42,6 +42,7 @@ coord lead
 ```
 
 A new Termic tab opens with the lead. Tell it what you want built.
+If you close that tab, the same command brings it back.
 Finished work is merged into the branch that is checked out, or the one you name with `--target`.
 Nothing is pushed.
 
@@ -86,7 +87,7 @@ It isn't a wall against a hostile agent on your own account.
 
 - The lead and the coders run as you, outside a sandbox. One that set out to could read `~/.coord`, including sealed reviews and the tokens there, or run git itself. Protect your main branch on GitHub if that matters.
 - Coders run without asking for permission at each step.
-- A sandboxed reviewer can't read the other reviewers' folders or `~/.coord`. It can still write to the repository's shared `.git`, so the coordinator's own git commands ignore hooks and monitors set there. A Claude reviewer may be able to read Claude Code's own history in `~/.claude`.
+- A sandboxed reviewer can't read the other reviewers' folders or `~/.coord`. It can still write to the repository's shared `.git`. So before a merge the coordinator checks the content of everything it merges against its hash, it runs no git hooks, and it stops when git was set up to run another program since you last ran `coord lead`. A Claude reviewer may be able to read Claude Code's own history in `~/.claude`.
 - What the coordinator knows is in `~/.coord/state.json`. Board shows it and decides which task may start, but changing a task on Board by hand changes nothing else.
 
 ## Other systems

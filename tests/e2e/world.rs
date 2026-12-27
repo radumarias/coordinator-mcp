@@ -333,6 +333,17 @@ impl Agent {
     pub fn stops(&self) {
         std::fs::write(self.file("state"), "done").unwrap();
     }
+    /// The person closes its tab, and keeps the task.
+    pub fn closes(&self) {
+        std::fs::write(self.file("state"), "inactive").unwrap();
+    }
+    /// The person archives it in Termic.
+    pub fn is_archived(&self) {
+        let id = self.info["id"].as_str().unwrap();
+        let mut c = Command::new(fake_termic());
+        c.args(["archive", id, "--yes", "--json"]).env("FAKE_TERMIC_DIR", &self.root).stdout(Stdio::null());
+        assert!(c.status().unwrap().success());
+    }
     pub fn write(&self, name: &str, text: &str) {
         std::fs::write(self.path().join(name), text).unwrap();
     }

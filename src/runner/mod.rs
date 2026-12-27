@@ -53,11 +53,18 @@ pub enum WaitOutcome {
     Running,
 }
 
+#[derive(Debug, Clone)]
+pub struct Found {
+    pub agent: AgentRef,
+    /// Whether its tab is open. A message opens a closed one again.
+    pub open: bool,
+}
+
 #[async_trait]
 pub trait AgentRunner: Send + Sync {
     async fn start(&self, spec: &StartSpec) -> Result<AgentRef>;
-    /// The live agent with this name, if there is one.
-    async fn find(&self, name: &str, repo: &Path) -> Result<Option<AgentRef>>;
+    /// The agent with this name, unless it was never started or is archived.
+    async fn find(&self, name: &str, repo: &Path) -> Result<Option<Found>>;
     /// Types a message to the agent once it has finished its current step.
     async fn send(&self, agent: &str, text: &str) -> Result<()>;
     async fn wait(&self, agent: &str, limit: Duration) -> Result<WaitOutcome>;

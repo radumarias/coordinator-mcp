@@ -26,7 +26,7 @@ fn a_coder_gets_its_own_worktree() {
         assert!(a.iter().any(|x| x == flag), "missing {flag}: {a:?}");
     }
     assert!(a.windows(2).any(|w| w == ["--base", "main"]));
-    assert!(!a.iter().any(|x| x == "--sandbox"));
+    assert!(a.windows(2).any(|w| w == ["--sandbox", "off"]), "whatever the project's default is");
 }
 
 #[test]

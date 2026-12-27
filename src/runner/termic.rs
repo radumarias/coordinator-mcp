@@ -11,9 +11,10 @@ use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
-use super::{AgentRunner, McpAccess, Place, StartSpec, WaitOutcome};
+use super::{AgentRunner, Found, McpAccess, Place, StartSpec, WaitOutcome};
 use crate::model::{AgentRef, Provider};
 use crate::store::{create_private_dir, write_private};
+use crate::text::plain;
 
 /// Termic's documented exit codes.
 const REFUSED: i32 = 1;
@@ -112,9 +113,8 @@ pub fn new_args(spec: &StartSpec, tokens: &Path) -> Vec<String> {
         Place::Existing { path } => args.extend(["--from".into(), path.to_string_lossy().into()]),
         Place::MainCheckout => args.push("--main".into()),
     }
-    if spec.sandboxed {
-        args.extend(strings(&["--sandbox", "enforce"]));
-    }
+    // Said either way, because a project can have a default of its own.
+    args.extend(strings(&["--sandbox", if spec.sandboxed { "enforce" } else { "off" }]));
     if spec.yolo {
         args.push("--yolo".into());
     }
@@ -175,13 +175,16 @@ impl AgentRunner for TermicRunner {
         if let Some(mcp) = &spec.mcp {
             write_token_file(&self.tokens, mcp, spec)?;
         }
-        agent_ref(&self.check(Some(&spec.repo), &new_args(spec, &self.tokens), Some(&spec.prompt)).await?)
+        agent_ref(&self.check(Some(&spec.repo), &new_args(spec, &self.tokens), Some(&plain(&spec.prompt))).await?)
     }
 
-    async fn find(&self, name: &str, repo: &Path) -> Result<Option<AgentRef>> {
+    async fn find(&self, name: &str, repo: &Path) -> Result<Option<Found>> {
         let a = self.run(Some(repo), &strings(&["status", name, "--json"]), None, COMMAND_LIMIT).await?;
         match a.code {
-            0 => agent_ref(&serde_json::from_str(&a.stdout)?).map(Some),
+            0 => {
+                let answer: Value = serde_json::from_str(&a.stdout)?;
+                Ok(Some(Found { agent: agent_ref(&answer)?, open: answer["task"]["work_state"] != "inactive" }))
+            }
             REFUSED => Ok(None),
             _ => Err(a.error("status")),
         }
@@ -189,6 +192,7 @@ impl AgentRunner for TermicRunner {
 
     async fn send(&self, agent: &str, text: &str) -> Result<()> {
         ensure!(!text.trim().is_empty(), "there is nothing to send");
+        let text = &plain(text);
         let send = async |how: &str| {
             self.run(None, &strings(&["send", agent, how, "--json", "-p", "-"]), Some(text), COMMAND_LIMIT).await
         };

@@ -36,7 +36,7 @@ impl Seat {
 
     /// The name it has on Board.
     pub fn profile(&self) -> String {
-        let reviewer = self.reviewer.map(|p| format!("-{}", p.slug())).unwrap_or_default();
+        let reviewer = self.reviewer.map(|p| format!("/{}", p.slug())).unwrap_or_default();
         format!("{}/{}{reviewer}", self.feature, self.task)
     }
 

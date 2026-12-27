@@ -1,5 +1,5 @@
 use coordinator_mcp::model::{Feature, FindingStatus, Phase, Provider, RoundProgress, Task};
-use coordinator_mcp::review::ReviewDoc;
+use coordinator_mcp::review::{ReviewDoc, ReviewFinding, Severity};
 use serde_json::json;
 
 use crate::plan::{draft, task};
@@ -173,4 +173,37 @@ fn changes_need_a_complete_round_and_something_to_change() {
     let mut t = reviewed_with_a_blocker();
     let minor = t.findings.iter().find(|f| f.title == "nit").unwrap().id.clone();
     assert_eq!(t.request_changes(&[minor], None).unwrap().len(), 2);
+}
+
+#[test]
+fn a_minor_finding_that_was_sent_back_is_not_listed_as_ignored() {
+    let mut t = coding();
+    t.open_round(C1, &ALL).unwrap();
+    let mut r = approve(C1, &[]);
+    r.findings.push(ReviewFinding {
+        severity: Severity::Minor,
+        file: None,
+        line: None,
+        title: "nit".into(),
+        detail: "d".into(),
+    });
+    t.submit_review(Provider::Codex, r).unwrap();
+    t.submit_review(Provider::Claude, approve(C1, &[])).unwrap();
+    t.submit_review(Provider::Antigravity, approve(C1, &[])).unwrap();
+    assert_eq!(t.open_minor().len(), 1);
+    let id = t.findings[0].id.clone();
+    t.request_changes(&[id], None).unwrap();
+    assert!(t.open_minor().is_empty());
+}
+
+#[test]
+fn nothing_left_to_change_brings_the_reviewed_commit_back() {
+    let mut t = reviewed_with_a_blocker();
+    t.request_changes(&[], None).unwrap();
+    assert!(!t.settle(C1), "a blocker is open");
+    let id = t.previous_ids()[0].clone();
+    t.waive(&id, "intended").unwrap();
+    assert!(!t.settle(C2), "that commit has no reviews");
+    assert!(t.settle(C1));
+    assert_eq!(t.merge_gate(C1, true).unwrap(), C1);
 }

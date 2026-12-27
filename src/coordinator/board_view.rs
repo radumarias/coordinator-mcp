@@ -84,6 +84,13 @@ pub fn reported(s: &mut State, f: &Feature, t: &Task, round: &Round, summary: &s
     s.queue(BoardOp::Needs { key: merge_key(f, &t.key), needs: reviews });
 }
 
+/// The coder has nothing to change, so the reviews of `commit` stand.
+pub fn settled(s: &mut State, f: &Feature, coder: &Seat, commit: &str) {
+    say(s, f, &coder.profile(), None, format!("Nothing left to change. {commit} stands as it was reviewed."));
+    let result = format!("commit {commit}");
+    s.queue(BoardOp::Complete { key: coder.board_key(), who: coder.profile(), result });
+}
+
 /// A review arrived. Nothing on Board says what is in it.
 pub fn reviewed(s: &mut State, reviewer: &Seat) {
     let result = "review received".into();

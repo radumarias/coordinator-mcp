@@ -31,6 +31,7 @@ async fn an_agent_is_started_messaged_waited_for_and_stopped() {
     let r = runner(dir.path());
     let mcp = McpAccess { url: "http://127.0.0.1:1/agent".into(), token: "t0ken".into() };
     let a = r.start(&StartSpec { mcp: Some(mcp), ..spec(&repo) }).await.unwrap();
+    assert!(r.find("f1-api", &repo).await.unwrap().unwrap().open);
     let token_file = dir.path().join("agents/f1-api.json");
     assert!(std::fs::read_to_string(&token_file).unwrap().contains("t0ken"));
     assert!(a.path.join("README.md").exists());
@@ -62,7 +63,14 @@ async fn an_agent_started_before_a_crash_is_found_again() {
     let r = runner(dir.path());
     assert!(r.find("f1-api", &repo).await.unwrap().is_none());
     let a = r.start(&spec(&repo)).await.unwrap();
-    assert_eq!(r.find("f1-api", &repo).await.unwrap().unwrap(), a);
+    assert_eq!(r.find("f1-api", &repo).await.unwrap().unwrap().agent, a);
+    std::fs::write(dir.path().join(format!("termic/{}.state", a.id)), "inactive").unwrap();
+    assert!(!r.find("f1-api", &repo).await.unwrap().unwrap().open, "its tab was closed");
+    r.send(&a.id, "are you there?").await.expect("a message opens it again");
+    assert!(r.find("f1-api", &repo).await.unwrap().unwrap().open);
+    r.send(&a.id, "x\u{1b}[201~\u{3}\u{9b}y\n\tz").await.unwrap();
+    let inbox = std::fs::read_to_string(dir.path().join(format!("termic/{}.inbox", a.id))).unwrap();
+    assert!(inbox.contains(r"x[201~y\n\tz"), "nothing that acts as a key press gets through: {inbox}");
 }
 
 #[tokio::test]

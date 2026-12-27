@@ -74,6 +74,7 @@ fn jobs(s: &State, retry_ms: u64) -> Vec<Job> {
 impl Coordinator {
     /// Runs until the program ends.
     pub async fn run(self: Arc<Self>) {
+        self.clean_up_merges().await;
         loop {
             if let Err(e) = self.tick().await {
                 tracing::error!("{e:#}");
@@ -82,6 +83,16 @@ impl Coordinator {
             tokio::select! {
                 () = pause => {}
                 () = self.wake.notified() => {}
+            }
+        }
+    }
+
+    /// A merge that was cut off keeps the branch checked out in its folder.
+    async fn clean_up_merges(&self) {
+        let _no_merge = self.merging.lock().await;
+        for lead in self.store.read(|s| s.leads.clone()).await {
+            if let Err(e) = git::remove_worktree(&lead.repo, &self.merge_folder(&lead)).await {
+                tracing::warn!("{e:#}");
             }
         }
     }
@@ -150,7 +161,7 @@ impl Coordinator {
         // It may be there already, if the coordinator went down just after starting it.
         let name = seat.agent_name(&f);
         let agent = match self.runner.find(&name, &lead.repo).await? {
-            Some(agent) => agent,
+            Some(found) => found.agent,
             None => {
                 let spec = match seat.reviewer {
                     None => self.coder_spec(name, &f, &t, &lead).await?,
@@ -208,7 +219,7 @@ impl Coordinator {
         self.check_isolation()?;
         let commit = &t.round().context("no round is open")?.commit;
         let path = self.home.join("worktrees").join(&name);
-        git::add_review_worktree(&lead.repo, &path, commit).await?;
+        git::add_review_worktree(&lead.repo, &path, commit, &lead.git).await?;
         ReviewFolder(path.clone()).clear();
         let base = git::merge_base(&lead.repo, &lead.target, commit).await?;
         Ok(StartSpec {
@@ -249,7 +260,14 @@ impl Coordinator {
             let attention = match outcome {
                 Ok(WaitOutcome::Running) => None,
                 Ok(WaitOutcome::NeedsInput) => Some("waits for input in its Termic tab".to_string()),
-                Err(e) => Some(format!("can't be watched: {e:#}")),
+                Err(e) => match self.is_archived(seat, &agent).await {
+                    Ok(true) if seat.reviewer.is_some() => return self.vacate(seat, &agent).await,
+                    Ok(true) => Some(
+                        "was archived in Termic. Its branch is still there. To go on, cancel the plan and draft a new one"
+                            .to_string(),
+                    ),
+                    _ => Some(format!("can't be watched: {e:#}")),
+                },
                 Ok(WaitOutcome::Stopped) if watch.attempts >= timing.max_nudges => {
                     // Already reported, or about to be.
                     let told = watch.attention.is_some() || idle >= nudge_after;
@@ -278,6 +296,24 @@ impl Coordinator {
                 Some((w.agent.clone()?, w.watch.clone()))
             })
             .await
+    }
+
+    async fn is_archived(&self, seat: &Seat, agent: &AgentRef) -> Result<bool> {
+        let repo = self.store.read(|s| anyhow::Ok(s.lead(&s.feature(&seat.feature)?.lead)?.repo.clone())).await?;
+        Ok(self.runner.find(&agent.name, &repo).await?.is_none())
+    }
+
+    /// Empties a seat whose agent is gone, so that a new one is started.
+    async fn vacate(&self, seat: &Seat, gone: &AgentRef) -> Result<()> {
+        self.change(|s| {
+            let to = Recipient::Agent(gone.clone());
+            s.letters.retain(|l| l.to != to);
+            if let Some(worker) = seat.find_mut(s) {
+                *worker = Worker::default();
+            }
+            Ok(())
+        })
+        .await
     }
 
     async fn remind(&self, seat: &Seat, agent: AgentRef, text: String) -> Result<()> {
@@ -407,8 +443,9 @@ impl Coordinator {
     async fn try_stop(&self, retired: &Retired) -> Result<()> {
         let agent = &retired.agent;
         if retired.review_of.is_none() && agent.path.exists() {
+            let trusted = self.store.read(|s| s.lead(&retired.lead).map(|l| l.git.clone())).await?;
             // Stopping it deletes its worktree.
-            ensure!(git::is_clean(&agent.path).await?, "{} has uncommitted work", agent.path.display());
+            ensure!(git::is_clean(&agent.path, &trusted).await?, "{} has uncommitted work", agent.path.display());
         }
         if let Err(e) = self.runner.stop(agent).await {
             let repo = retired.review_of.as_deref().unwrap_or(&agent.path);

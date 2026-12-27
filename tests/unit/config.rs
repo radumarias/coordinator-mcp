@@ -14,6 +14,8 @@ fn only_loopback_addresses_are_accepted() {
     assert!(Config::parse("listen = \"192.168.1.4:4110\"").is_err());
     assert!(Config::parse("[board]\nurl = \"http://example.com/api/board\"").is_err());
     assert!(Config::parse("listen = \"[::1]:4110\"").is_ok());
+    // Board listens on this one, and names its token file after it.
+    assert!(Config::parse("[board]\nurl = \"http://localhost:4100/api/board\"").is_err());
 }
 
 #[test]

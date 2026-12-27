@@ -11,6 +11,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::board::Claim;
+use crate::git::Trusted;
 use crate::review::{Previous, PreviousStatus, ReviewDoc, ReviewFinding, Severity, Verdict};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
@@ -173,8 +174,15 @@ pub struct ReviewSlot {
 #[serde(rename_all = "snake_case")]
 pub enum FindingStatus {
     Open,
-    Fixed { round: u32 },
-    Waived { reason: String },
+    /// A minor one that went back to the coder. Reviewers of the next commit raise it again if
+    /// it still matters.
+    Sent,
+    Fixed {
+        round: u32,
+    },
+    Waived {
+        reason: String,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -245,7 +253,7 @@ impl Feature {
         for (i, t) in draft.tasks.iter().enumerate() {
             ensure!(
                 valid_key(&t.key),
-                "{:?} isn't a usable task key: start with a lowercase letter, then letters, digits or dashes, 40 at most",
+                "{:?} isn't a usable task key: start with a lowercase letter, then letters, digits or dashes, 40 at most, and not a reviewer's name such as api-r1-codex",
                 t.key
             );
             ensure!(!draft.tasks[..i].iter().any(|o| o.key == t.key), "two tasks are called {}", t.key);
@@ -321,7 +329,13 @@ impl Feature {
 }
 
 fn valid_key(key: &str) -> bool {
-    key.len() <= 40
+    // `api-r1-codex` is the name of a reviewer of `api`.
+    let reviewer = Provider::ALL.iter().any(|p| {
+        let round = key.strip_suffix(p.slug()).and_then(|k| k.strip_suffix('-')).and_then(|k| k.rsplit_once("-r"));
+        round.is_some_and(|(_, n)| n.parse::<u32>().is_ok())
+    });
+    !reviewer
+        && key.len() <= 40
         && key.starts_with(|c: char| c.is_ascii_lowercase())
         && !key.ends_with('-')
         && key.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
@@ -476,8 +490,22 @@ impl Task {
             !send.is_empty() || note.is_some_and(|n| !n.trim().is_empty()),
             "no finding is blocking: name the findings to fix, or say what to change"
         );
+        for f in self.findings.iter_mut().filter(|f| f.is_open(Severity::Minor) && also.contains(&f.id)) {
+            f.status = FindingStatus::Sent;
+        }
         self.phase = Phase::Coding;
         Ok(send)
+    }
+
+    /// Goes back to the reviews of `head` when the coder has nothing left to change: every
+    /// blocking finding was accepted in the meantime. Returns whether that was so.
+    pub fn settle(&mut self, head: &str) -> bool {
+        let reviewed = self.round().is_some_and(|r| r.commit == head);
+        let settled = self.phase == Phase::Coding && reviewed && self.open_blockers().is_empty();
+        if settled {
+            self.phase = Phase::Reviewed;
+        }
+        settled
     }
 
     /// The open blocking finding with this id.
@@ -519,6 +547,8 @@ pub struct Lead {
     /// The branch finished work is merged into.
     pub target: String,
     pub token_sha: String,
+    /// The repository's settings when the person last ran `coord lead`.
+    pub git: Trusted,
     pub agent: Option<AgentRef>,
 }
 
@@ -527,7 +557,7 @@ pub struct Lead {
 #[serde(rename_all = "snake_case")]
 pub enum Action {
     Start { feature: String },
-    Merge { feature: String, task: String, commit: String },
+    Merge { feature: String, task: String, commit: String, target: String },
     Waive { feature: String, task: String, finding: String, reason: String },
 }
 
@@ -702,7 +732,11 @@ impl State {
         ensure!(f.state == FeatureState::Running, "{} isn't running", f.id);
         match action {
             Action::Start { .. } => Ok(()),
-            Action::Merge { task, commit, .. } => f.task(task)?.merge_gate(commit, true).map(drop),
+            Action::Merge { task, commit, target, .. } => {
+                let now = &self.lead(&f.lead)?.target;
+                ensure!(now == target, "work is merged into {now} now, and the question was about {target}");
+                f.task(task)?.merge_gate(commit, true).map(drop)
+            }
             Action::Waive { task, finding, reason, .. } => f.task(task)?.clone().waive(finding, reason),
         }
     }

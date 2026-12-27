@@ -92,8 +92,8 @@ impl Config {
         ensure!(config.address()?.ip().is_loopback(), "listen must be a loopback address, such as 127.0.0.1:4110");
         let board = reqwest::Url::parse(&config.board.url).context("board.url isn't a URL")?;
         ensure!(
-            matches!(board.host_str(), Some("127.0.0.1" | "localhost" | "[::1]")),
-            "board.url must be on this machine"
+            board.host_str() == Some("127.0.0.1"),
+            "board.url must start with http://127.0.0.1, which is where a local Board listens"
         );
         Ok(config)
     }
@@ -110,7 +110,8 @@ impl Config {
 /// The data folder: `$COORD_HOME`, or `~/.coord`.
 pub fn home() -> Result<PathBuf> {
     if let Some(dir) = std::env::var_os("COORD_HOME") {
-        return Ok(dir.into());
+        // Agents and git run in other folders.
+        return std::path::absolute(dir).context("COORD_HOME isn't a usable path");
     }
     Ok(std::env::home_dir().context("no home folder: set COORD_HOME")?.join(".coord"))
 }

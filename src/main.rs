@@ -12,6 +12,7 @@ use coordinator_mcp::coordinator::Coordinator;
 use coordinator_mcp::runner::termic::TermicRunner;
 use coordinator_mcp::server::{self, ADMIN_TOKEN_FILE, Decision, NewLead, Question};
 use coordinator_mcp::store::Store;
+use coordinator_mcp::text::plain;
 use serde_json::Value;
 use tokio::process::{Child, Command};
 use tokio::signal::unix::{SignalKind, signal};
@@ -87,12 +88,14 @@ async fn serve(home: PathBuf, config: Config) -> Result<()> {
     let coordinator = Coordinator::new(home.clone(), config, store, board, runner);
     let router = server::router(coordinator.clone(), &home)?;
     let mut killed = signal(SignalKind::terminate())?;
-    tokio::select! {
+    let result = tokio::select! {
         result = axum::serve(listener, router) => result.context("the server stopped"),
-        () = coordinator.run() => Ok(()),
+        () = coordinator.clone().run() => Ok(()),
         _ = tokio::signal::ctrl_c() => Ok(()),
         _ = killed.recv() => Ok(()),
-    }
+    };
+    coordinator.finish().await;
+    result
 }
 
 /// A Board this program started, which stops with it.
@@ -152,7 +155,7 @@ async fn decide(api: &Api, id: u32, approve: bool) -> Result<()> {
             .into_iter()
             .find(|q| q.id == id)
             .with_context(|| format!("question {id} isn't waiting for an answer"))?;
-        print!("{}\n\nType yes to approve: ", q.question);
+        print!("{}\n\nType yes to approve: ", plain(&q.question));
         std::io::stdout().flush()?;
         let mut line = String::new();
         std::io::stdin().read_line(&mut line)?;
@@ -180,7 +183,7 @@ fn print_status(status: &Value) {
         println!("\nNothing needs you.");
     } else {
         println!("\nNeeds you:");
-        needs.iter().for_each(|n| println!("- {}", text(n)));
+        needs.iter().for_each(|n| println!("- {}", plain(&text(n))));
     }
 }
 

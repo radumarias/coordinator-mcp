@@ -19,6 +19,7 @@ const tasks = () => readdirSync(root).filter((f) => f.endsWith(".task.json")).ma
 const save = (task) => writeFileSync(join(root, `${task.id}.task.json`), JSON.stringify(task, null, 2));
 const state = (id, value) => writeFileSync(join(root, `${id}.state`), value);
 const find = (sel) => tasks().find((t) => !t.archived && (t.id === sel || t.name === sel)) ?? fail(1, `no task "${sel}"`);
+const workState = (t) => readFileSync(join(root, `${t.id}.state`), "utf8").trim();
 const summary = (t) => ({ id: t.id, name: t.name, project: "p", agent: t.agent, branch: t.branch, base_branch: "main", path: t.path, is_main_checkout: t.main, created: "" });
 
 const [verb, ...rest] = process.argv.slice(2);
@@ -50,6 +51,7 @@ if (verb === "new") {
   console.log(JSON.stringify({ task: summary(task) }));
 } else if (verb === "send") {
   const t = find(words[0]);
+  if (workState(t) === "inactive" && !flags["--resume"]) fail(1, "no agent is running");
   appendFileSync(join(root, `${t.id}.inbox`), JSON.stringify(text) + "\n");
   state(t.id, "working");
   console.log(JSON.stringify({ task_id: t.id }));
@@ -66,7 +68,8 @@ if (verb === "new") {
     await new Promise((r) => setTimeout(r, 25));
   }
 } else if (verb === "status") {
-  console.log(JSON.stringify({ task: { ...summary(find(words[0])), sandbox: "off", sessions: 0 } }));
+  const t = find(words[0]);
+  console.log(JSON.stringify({ task: { ...summary(t), work_state: workState(t), sandbox: "off", sessions: 0 } }));
 } else if (verb === "archive") {
   if (!flags["--yes"]) fail(1, "needs --yes");
   const t = find(words[0]);

@@ -16,3 +16,4 @@ pub mod review;
 pub mod runner;
 pub mod server;
 pub mod store;
+pub mod text;

@@ -63,3 +63,9 @@ fn antigravity_cannot_be_the_coder_yet() {
     let err = build(draft(vec![t])).unwrap_err().to_string();
     assert!(err.contains("Antigravity"), "{err}");
 }
+
+#[test]
+fn a_task_cannot_take_a_reviewers_name() {
+    assert!(build(draft(vec![task("api-r1-codex", &[])])).is_err());
+    assert!(build(draft(vec![task("add-codex", &[])])).is_ok());
+}
