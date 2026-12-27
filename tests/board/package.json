@@ -1,0 +1,6 @@
+{
+  "name": "coordinator-mcp-test-board",
+  "private": true,
+  "description": "The Vercel Board version the tests run against",
+  "dependencies": { "@vercel/board": "0.88.0" }
+}

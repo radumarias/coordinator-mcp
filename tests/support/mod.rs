@@ -1,0 +1,98 @@
+//! What the integration and end-to-end tests share: a throwaway repository, a real local Board
+//! and the stand-in for Termic.
+#![allow(dead_code)]
+
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+pub fn root() -> &'static Path {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+}
+
+pub fn fake_termic() -> PathBuf {
+    root().join("tests/support/fake-termic.mjs")
+}
+
+pub fn free_port() -> u16 {
+    TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+}
+
+/// Runs git in `dir` and returns what it printed. Panics when it fails.
+pub fn git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git").current_dir(dir).args(args).output().unwrap();
+    assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8(out.stdout).unwrap().trim().to_string()
+}
+
+/// A repository on `main` with one commit, which signs nothing.
+pub fn repo(dir: &Path) -> PathBuf {
+    let repo = dir.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    for (k, v) in [("user.name", "Test"), ("user.email", "test@example.com"), ("commit.gpgsign", "false")] {
+        git(&repo, &["config", k, v]);
+    }
+    commit(&repo, "README.md", "hello\n");
+    repo.canonicalize().unwrap()
+}
+
+/// Writes one file, commits it and returns the commit.
+pub fn commit(dir: &Path, file: &str, text: &str) -> String {
+    std::fs::write(dir.join(file), text).unwrap();
+    git(dir, &["add", file]);
+    git(dir, &["commit", "-q", "-m", &format!("Change {file}")]);
+    git(dir, &["rev-parse", "HEAD"])
+}
+
+/// A real Vercel Board on a free port, stopped when dropped.
+pub struct Board {
+    child: Child,
+    pub url: String,
+    pub config_home: PathBuf,
+}
+
+impl Board {
+    pub fn start(dir: &Path) -> Board {
+        let cli = root().join("tests/board/node_modules/@vercel/board/dist/cli.mjs");
+        assert!(cli.exists(), "run `npm ci --prefix tests/board` first");
+        let port = free_port();
+        let config_home = dir.join("xdg");
+        let child = Command::new("node")
+            .arg(cli)
+            .args(["serve", "--no-open", "--no-inspect", "--port", &port.to_string(), "--dir"])
+            .arg(dir.join("board"))
+            .env("XDG_CONFIG_HOME", &config_home)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let board = Board { child, url: format!("http://127.0.0.1:{port}/api/board"), config_home };
+        let start = Instant::now();
+        while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
+            assert!(start.elapsed() < Duration::from_secs(30), "Board did not start");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        board
+    }
+}
+
+impl Drop for Board {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Polls until `f` answers, or fails after 20 seconds.
+pub async fn eventually<T>(what: &str, mut f: impl AsyncFnMut() -> Option<T>) -> T {
+    let start = Instant::now();
+    loop {
+        if let Some(v) = f().await {
+            return v;
+        }
+        assert!(start.elapsed() < Duration::from_secs(20), "timed out waiting for {what}");
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+}

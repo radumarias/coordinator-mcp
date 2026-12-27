@@ -1,0 +1,74 @@
+use std::path::Path;
+use std::time::Duration;
+
+use coordinator_mcp::model::Provider;
+use coordinator_mcp::runner::termic::TermicRunner;
+use coordinator_mcp::runner::{AgentRunner, Place, StartSpec, WaitOutcome};
+
+use crate::support::{fake_termic, repo};
+
+fn runner(dir: &Path) -> TermicRunner {
+    TermicRunner::new(fake_termic()).with_env("FAKE_TERMIC_DIR", dir.join("termic"))
+}
+
+fn spec(repo: &Path) -> StartSpec {
+    StartSpec {
+        name: "f1-api".into(),
+        repo: repo.into(),
+        provider: Provider::Claude,
+        prompt: "Do \"it\"\nplease".into(),
+        place: Place::NewWorktree { base: "main".into() },
+        mcp: None,
+        sandboxed: false,
+        yolo: true,
+    }
+}
+
+#[tokio::test]
+async fn an_agent_is_started_messaged_waited_for_and_stopped() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = repo(dir.path());
+    let r = runner(dir.path());
+    let a = r.start(&spec(&repo)).await.unwrap();
+    assert!(a.path.join("README.md").exists());
+    let saved = std::fs::read_to_string(dir.path().join(format!("termic/{}.task.json", a.id))).unwrap();
+    assert!(saved.contains("Do \\\"it\\\"\\nplease"), "{saved}");
+
+    assert_eq!(r.wait(&a.id, Duration::from_secs(1)).await.unwrap(), WaitOutcome::Running);
+    let state = dir.path().join(format!("termic/{}.state", a.id));
+    std::fs::write(&state, "needs_input").unwrap();
+    assert_eq!(r.wait(&a.id, Duration::from_secs(5)).await.unwrap(), WaitOutcome::NeedsInput);
+    std::fs::write(&state, "done").unwrap();
+    assert_eq!(r.wait(&a.id, Duration::from_secs(5)).await.unwrap(), WaitOutcome::Stopped);
+    std::fs::write(&state, "unknown").unwrap();
+    assert!(r.wait(&a.id, Duration::from_secs(5)).await.is_err());
+
+    r.send(&a.id, "- a note\nwith two lines").await.unwrap();
+    let inbox = std::fs::read_to_string(dir.path().join(format!("termic/{}.inbox", a.id))).unwrap();
+    assert!(inbox.contains("- a note\\nwith two lines"), "{inbox}");
+
+    r.stop(&a.id).await.unwrap();
+    assert!(!a.path.exists());
+}
+
+#[tokio::test]
+async fn an_agent_started_before_a_crash_is_found_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = repo(dir.path());
+    let r = runner(dir.path());
+    assert!(r.find("f1-api", &repo).await.unwrap().is_none());
+    let a = r.start(&spec(&repo)).await.unwrap();
+    assert_eq!(r.find("f1-api", &repo).await.unwrap().unwrap(), a);
+}
+
+#[tokio::test]
+async fn termic_not_running_is_said_plainly() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = repo(dir.path());
+    std::fs::create_dir_all(dir.path().join("termic")).unwrap();
+    std::fs::write(dir.path().join("termic/app-not-running"), "").unwrap();
+    let r = runner(dir.path());
+    let err = format!("{:#}", r.start(&spec(&repo)).await.unwrap_err());
+    assert!(err.contains("not running"), "{err}");
+    assert!(r.find("f1-api", &repo).await.is_err(), "not running is not the same as not found");
+}

@@ -1,0 +1,76 @@
+#!/usr/bin/env node
+// Stands in for the `termic` command line in tests. It keeps tasks as files under
+// FAKE_TERMIC_DIR and makes real git worktrees, but starts no agent: the test plays the agents
+// by writing files and setting each task's state.
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync, appendFileSync } from "node:fs";
+import { join } from "node:path";
+
+const root = process.env.FAKE_TERMIC_DIR;
+mkdirSync(root, { recursive: true });
+if (existsSync(join(root, "app-not-running"))) fail(4, "termic is not running");
+
+function fail(code, message) {
+  process.stderr.write(`termic: ${message}\n`);
+  process.exit(code);
+}
+const git = (cwd, ...args) => execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+const tasks = () => readdirSync(root).filter((f) => f.endsWith(".task.json")).map((f) => JSON.parse(readFileSync(join(root, f), "utf8")));
+const save = (task) => writeFileSync(join(root, `${task.id}.task.json`), JSON.stringify(task, null, 2));
+const state = (id, value) => writeFileSync(join(root, `${id}.state`), value);
+const find = (sel) => tasks().find((t) => !t.archived && (t.id === sel || t.name === sel)) ?? fail(1, `no task "${sel}"`);
+const summary = (t) => ({ id: t.id, name: t.name, project: "p", agent: t.agent, branch: t.branch, base_branch: "main", path: t.path, is_main_checkout: t.main, created: "" });
+
+const [verb, ...rest] = process.argv.slice(2);
+const flags = {}, words = [], agentArgs = [];
+const boolean = new Set(["--worktree", "--main", "--yolo", "--json", "--no-group", "--queue", "--yes", "--resume"]);
+for (let i = 0; i < rest.length; i++) {
+  const a = rest[i];
+  if (a.startsWith("--arg=")) agentArgs.push(a.slice(6));
+  else if (boolean.has(a)) flags[a] = true;
+  else if (a.startsWith("-")) flags[a] = rest[++i];
+  else words.push(a);
+}
+const text = flags["-p"] === "-" ? readFileSync(0, "utf8") : flags["-p"];
+
+if (verb === "new") {
+  const name = words[0];
+  if (tasks().some((t) => !t.archived && t.name === name)) fail(1, `a task named "${name}" already exists in this project`);
+  const id = `t${tasks().length + 1}-${process.pid}`;
+  let path = process.cwd(), branch = "main";
+  if (flags["--from"]) { path = flags["--from"]; branch = "HEAD"; }
+  if (flags["--worktree"]) {
+    branch = `termic/${name}`;
+    path = join(root, "worktrees", name);
+    git(process.cwd(), "worktree", "add", "-q", "-b", branch, path, flags["--base"]);
+  }
+  const task = { id, name, agent: flags["--agent"], path, branch, main: !!flags["--main"], repo: process.cwd(), sandbox: flags["--sandbox"] ?? "off", yolo: !!flags["--yolo"], args: agentArgs, prompt: text };
+  save(task);
+  state(id, "working");
+  console.log(JSON.stringify({ task: summary(task) }));
+} else if (verb === "send") {
+  const t = find(words[0]);
+  appendFileSync(join(root, `${t.id}.inbox`), JSON.stringify(text) + "\n");
+  state(t.id, "working");
+  console.log(JSON.stringify({ task_id: t.id }));
+} else if (verb === "wait") {
+  const t = find(words[0]);
+  const until = Date.now() + parseInt(flags["--timeout"]) * 1000;
+  for (;;) {
+    if (JSON.parse(readFileSync(join(root, `${t.id}.task.json`), "utf8")).archived) fail(1, "the task is gone");
+    const now = readFileSync(join(root, `${t.id}.state`), "utf8").trim();
+    const code = { done: 0, needs_input: 3, unknown: 1 }[now];
+    if (code === 1) fail(1, "work-done detection is off for this agent");
+    if (code !== undefined) { console.log(JSON.stringify({ task_id: t.id, outcome: now })); process.exit(code); }
+    if (Date.now() > until) { console.log(JSON.stringify({ task_id: t.id, outcome: "timeout" })); process.exit(7); }
+    await new Promise((r) => setTimeout(r, 25));
+  }
+} else if (verb === "status") {
+  console.log(JSON.stringify({ task: { ...summary(find(words[0])), sandbox: "off", sessions: 0 } }));
+} else if (verb === "archive") {
+  if (!flags["--yes"]) fail(1, "needs --yes");
+  const t = find(words[0]);
+  if (!t.main) git(t.repo, "worktree", "remove", "--force", t.path);
+  save({ ...t, archived: true });
+  console.log(JSON.stringify({ task_id: t.id, name: t.name, project: "p", killed_agents: 1 }));
+} else fail(2, `unknown command ${verb}`);
