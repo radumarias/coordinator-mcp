@@ -127,6 +127,6 @@ impl Coordinator {
             })
             .await;
         let Some(id) = current else { bail!("That question changed or was answered elsewhere, so nothing was done.") };
-        self.decide_outside_chat(id, Some(&press.version), approved).await.map(drop)
+        self.decide_outside_chat(id, Some(press.version), approved).await.map(drop)
     }
 }

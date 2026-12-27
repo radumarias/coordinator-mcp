@@ -22,16 +22,18 @@ const save = (task) => {
   writeFileSync(`${file}.new`, JSON.stringify(task, null, 2));
   renameSync(`${file}.new`, file);
 };
+const tabState = (now) => (now === "unknown" ? undefined : now === "needs_input" ? "waiting" : now);
 const isOff = (name) => ["inactive", "exited"].includes(name);
 const state = (id, value) => writeFileSync(join(root, `${id}.state`), value);
 const find = (sel) => tasks().find((t) => !t.archived && (t.id === sel || t.name === sel)) ?? fail(1, `no task "${sel}"`);
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const workState = (t) => readFileSync(join(root, `${t.id}.state`), "utf8").trim();
 const summary = (t) => ({ id: t.id, name: t.name, project: "p", agent: t.agent, branch: t.branch, base_branch: "main", path: t.path, is_main_checkout: t.main, created: "" });
 
 const [verb, ...rest] = process.argv.slice(2);
 const flags = {}, words = [], agentArgs = [];
 if (!rest.includes("--no-launch")) fail(9, "this would open Termic again after the person quit it");
-const boolean = new Set(["--no-launch", "--worktree", "--main", "--yolo", "--json", "--no-group", "--queue", "--yes", "--resume"]);
+const boolean = new Set(["--no-launch", "--worktree", "--main", "--yolo", "--json", "--no-group", "--queue", "--yes", "--resume", "--wait"]);
 for (let i = 0; i < rest.length; i++) {
   const a = rest[i];
   if (a.startsWith("--arg=")) agentArgs.push(a.slice(6));
@@ -43,6 +45,8 @@ const text = flags["-p"] === "-" ? readFileSync(0, "utf8") : flags["-p"];
 
 if (verb === "new") {
   const name = words[0];
+  // Termic goes on with this even when nobody waits for the answer any more.
+  while (existsSync(join(root, "slow-start"))) await sleep(25);
   if (tasks().some((t) => !t.archived && t.name === name)) fail(1, `a task named "${name}" already exists in this project`);
   const id = `t${tasks().length + 1}-${process.pid}`;
   let path = process.cwd(), branch = "main";
@@ -58,7 +62,8 @@ if (verb === "new") {
   if (flags["--worktree"]) {
     branch = `termic/${name}`;
     path = join(root, "worktrees", name);
-    git(process.cwd(), "worktree", "add", "-q", "-b", branch, path, flags["--base"]);
+    git(process.cwd(), "branch", "--no-track", branch, flags["--base"]);
+    git(process.cwd(), "worktree", "add", "-q", path, branch);
   }
   const task = { id, name, agent: flags["--agent"], path, branch, main: !!flags["--main"], repo: process.cwd(), sandbox: flags["--sandbox"] ?? "off", yolo: !!flags["--yolo"], args: agentArgs, prompt: text };
   save(task);
@@ -68,8 +73,22 @@ if (verb === "new") {
 } else if (verb === "send") {
   const t = find(words[0]);
   if (isOff(workState(t)) && !flags["--resume"]) fail(1, "no agent is running");
+  if (flags["--wait"] && workState(t) === "unknown") fail(1, "work-done detection is off for this agent");
+  const events = flags["--output-format"] === "stream-json";
+  const say = (event) => events && console.log(JSON.stringify({ event }));
+  if (flags["--queue"] && existsSync(join(root, "queues")) && workState(t) === "working") {
+    say("queued");
+    while (workState(t) === "working") {
+      // A window that reloads forgets its queue.
+      if (existsSync(join(root, "reloads"))) process.exit(9);
+      await sleep(25);
+    }
+    if (isOff(workState(t))) fail(1, "the agent went away while waiting");
+  }
   appendFileSync(join(root, `${t.id}.inbox`), JSON.stringify(text) + "\n");
   state(t.id, "working");
+  say("prompt_delivered");
+  while (flags["--wait"] && workState(t) === "working") await sleep(25);
   console.log(JSON.stringify({ task_id: t.id }));
 } else if (verb === "wait") {
   const t = find(words[0]);
@@ -82,7 +101,7 @@ if (verb === "new") {
     if (code === 1) fail(1, "work-done detection is off for this agent");
     if (code !== undefined) { console.log(JSON.stringify({ task_id: t.id, outcome: now })); process.exit(code); }
     if (Date.now() > until) { console.log(JSON.stringify({ task_id: t.id, outcome: "timeout" })); process.exit(7); }
-    await new Promise((r) => setTimeout(r, 25));
+    await sleep(25);
   }
 } else if (verb === "project") {
   console.log(JSON.stringify({ projects: [{ id: "p1", name: "p", root_path: readFileSync(join(root, "project"), "utf8") }] }));
@@ -91,7 +110,7 @@ if (verb === "new") {
   const docker = existsSync(join(root, "docker-by-default")) && t.branch === "HEAD";
   const now = workState(t);
   // A program that ended leaves its tab open.
-  const tabs = now === "inactive" ? [] : [{ id: "tab1", index: 1, kind: "agent", live: now !== "exited" }];
+  const tabs = now === "inactive" ? [] : [{ id: "tab1", index: 1, kind: "agent", live: now !== "exited", state: tabState(now) }];
   console.log(JSON.stringify({ task: { ...summary(t), work_state: now, sandbox: docker ? "off" : t.sandbox, tabs } }));
 } else if (verb === "stop") {
   const t = find(words[0]);

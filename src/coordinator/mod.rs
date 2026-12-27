@@ -348,7 +348,7 @@ impl Coordinator {
         .await?;
         Ok(format!(
             "{feature} is cancelled, and its agents are being stopped. Their branches stay. You hear about it if a \
-             coder had uncommitted work."
+             coder had work that is on no branch."
         ))
     }
 
@@ -362,18 +362,19 @@ impl Coordinator {
                 owned(s, lead, action.feature())?;
                 s.check(&action)?;
                 let question = plain(&question);
-                let (same, mut others): (Vec<_>, Vec<_>) = open_questions(s).cloned().partition(|a| a.action == action);
-                let approval = match same.into_iter().next() {
-                    Some(a) if a.question == question => a,
-                    // What the person should know has changed since, so an answer to the old text doesn't count.
-                    Some(a) => Approval { question, nonce: new_token(), ..a },
-                    None => {
-                        s.next_approval += 1;
-                        Approval { id: s.next_approval, lead: lead.into(), action, question, nonce: new_token() }
+                s.approvals = open_questions(s).cloned().collect();
+                if let Some(a) = s.approvals.iter_mut().find(|a| a.action == action) {
+                    if a.question != question {
+                        // What the person should know has changed since, so an answer to the old text doesn't count.
+                        a.question = question;
+                        a.nonce = new_token();
                     }
-                };
-                others.push(approval.clone());
-                s.approvals = others;
+                    return Ok(a.clone());
+                }
+                s.next_approval += 1;
+                let approval =
+                    Approval { id: s.next_approval, lead: lead.into(), action, question, nonce: new_token() };
+                s.approvals.push(approval.clone());
                 Ok(approval)
             })
             .await
@@ -404,25 +405,27 @@ impl Coordinator {
         self.propose(lead, Action::Start { feature: feature.into(), target }, question).await
     }
 
-    /// The commit of a task that may be merged right now.
-    async fn mergeable(&self, lead: &str, feature: &str, task: &str) -> Result<(Task, String)> {
-        let t = self.store.read(|s| owned(s, lead, feature)?.task(task).cloned()).await?;
+    /// The commit of a task that may be merged right now, and the branch it goes to.
+    async fn mergeable(&self, lead: &str, feature: &str, task: &str) -> Result<(Task, String, String)> {
+        let (t, target) = self
+            .store
+            .read(|s| anyhow::Ok((owned(s, lead, feature)?.task(task)?.clone(), s.lead(lead)?.target.clone())))
+            .await?;
         // The rules that need no look at the worktree come first: theirs are the clearer refusals.
         let reviewed = t.round().map(|r| r.commit.clone()).unwrap_or_default();
-        t.merge_gate(&reviewed, true)?;
+        t.merge_gate(&reviewed, true, &target)?;
         let agent = t.worker.agent.as_ref().context("the coder is gone")?;
         if !agent.path.exists() {
             // Its tab was archived. What was reviewed can't have changed.
-            return Ok((t, reviewed));
+            return Ok((t, reviewed, target));
         }
         let clean = git::is_clean(&agent.path).await?;
-        let commit = t.merge_gate(&git::head(&agent.path).await?, clean)?;
-        Ok((t, commit))
+        let commit = t.merge_gate(&git::head(&agent.path).await?, clean, &target)?;
+        Ok((t, commit, target))
     }
 
     pub async fn propose_merge(&self, lead: &str, feature: &str, task: &str) -> Result<Approval> {
-        let (t, commit) = self.mergeable(lead, feature, task).await?;
-        let target = self.store.read(|s| s.lead(lead).map(|l| l.target.clone())).await?;
+        let (t, commit, target) = self.mergeable(lead, feature, task).await?;
         let mut question = format!(
             "Merge {task} ({}) into {target}?\n\nCommit {commit} has all three reviews, and no blocking \
              finding is open.",
@@ -470,14 +473,13 @@ impl Coordinator {
         self.propose(lead, action, question).await
     }
 
-    /// Carries out what the person decided. `nonce` ties an answer from the chat to the question
-    /// it was given for.
+    /// Carries out what the person decided. `nonce` ties the answer to the text they read.
     pub async fn decide(self: &Arc<Self>, id: u32, nonce: Option<&str>, approved: bool) -> Result<String> {
         let approval = self
             .change(|s| {
                 let asked = |a: &Approval| a.id == id && nonce.is_none_or(|n| n == a.nonce);
                 let i = s.approvals.iter().position(asked);
-                let i = i.with_context(|| format!("question {id} isn't waiting for an answer"))?;
+                let i = i.with_context(|| format!("question {id} has changed, or isn't waiting for an answer"))?;
                 if approved {
                     s.check(&s.approvals[i].action)?;
                 }
@@ -505,10 +507,15 @@ impl Coordinator {
     }
 
     /// The person's answer from a terminal or the panel. The lead hears about it in its chat.
-    pub async fn decide_outside_chat(self: &Arc<Self>, id: u32, nonce: Option<&str>, approved: bool) -> Result<String> {
-        let asked = |a: &&Approval| a.id == id && nonce.is_none_or(|n| n == a.nonce);
-        let lead = self.store.read(|s| s.approvals.iter().find(asked).map(|a| a.lead.clone())).await;
-        let result = self.decide(id, nonce, approved).await;
+    pub async fn decide_outside_chat(
+        self: &Arc<Self>,
+        id: u32,
+        nonce: Option<String>,
+        approved: bool,
+    ) -> Result<String> {
+        ensure!(nonce.is_some() || !approved, "a yes needs the nonce of the question that was read");
+        let lead = self.store.read(|s| s.approvals.iter().find(|a| a.id == id).map(|a| a.lead.clone())).await;
+        let result = self.decide(id, nonce.as_deref(), approved).await;
         if let Some(lead) = lead {
             let news = match &result {
                 Ok(text) if approved => format!("The person approved question {id}. {text}"),
@@ -535,7 +542,7 @@ impl Coordinator {
 
     async fn merge(&self, lead: &str, feature: &str, task: &str, commit: &str, target: &str) -> Result<String> {
         let _one_at_a_time = self.merging.lock().await;
-        let (t, now) = self.mergeable(lead, feature, task).await?;
+        let (t, now, _) = self.mergeable(lead, feature, task).await?;
         ensure!(now == commit, "the code changed since the person approved the merge");
         let (l, f) = self.store.read(|s| anyhow::Ok((s.lead(lead)?.clone(), s.feature(feature)?.clone()))).await?;
         let trailer = format!("Coordinator-Task: {}/{task}", f.channel());

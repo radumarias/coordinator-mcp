@@ -3,6 +3,9 @@
 mod support;
 mod world;
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use serde_json::json;
 use support::{commit, eventually, git, signal};
 use world::{Client, Person, Protocol, World, approve, block};
@@ -195,14 +198,12 @@ async fn a_chat_that_cannot_ask_leaves_the_approval_to_the_terminal() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("terminal"));
     assert_eq!(w.agents().len(), 1);
 
-    let admin = std::fs::read_to_string(w.home().join("admin.token")).unwrap();
-    let url = format!("http://127.0.0.1:{}/admin/approvals/1", w.port);
-    let post = async |token: &str| {
-        reqwest::Client::new().post(&url).bearer_auth(token).json(&json!({"approve": true})).send().await.unwrap()
-    };
-    assert_eq!(post("wrong").await.status(), 401);
-    assert_eq!(post(&w.agent("coord-lead").await.mcp().1).await.status(), 401, "the lead's own token approves nothing");
-    assert!(post(admin.trim()).await.status().is_success());
+    let question = w.questions().await[0].clone();
+    assert_eq!(w.approve(&question, Some("wrong")).await, 401);
+    let own = w.agent("coord-lead").await.mcp().1;
+    assert_eq!(w.approve(&question, Some(&own)).await, 401, "the lead's own token approves nothing");
+    assert_eq!(w.approve(&json!({"id": 1}), None).await, 409, "a yes belongs to a text that was read");
+    assert_eq!(w.approve(&question, None).await, 200);
     w.agent("f1-api").await;
     w.agent("coord-lead").await.told("approved").await;
 }
@@ -403,8 +404,7 @@ fn coord_with_npx(dir: &std::path::Path, script: &str) -> (std::process::Child, 
     std::fs::write(home.join("config.toml"), config).unwrap();
     let bin = dir.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
-    std::fs::write(bin.join("npx"), format!("#!/bin/sh\n{script}\n")).unwrap();
-    std::fs::set_permissions(bin.join("npx"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    support::script(bin.join("npx"), script);
     let coord = std::process::Command::new(env!("CARGO_BIN_EXE_coord"))
         .arg("serve")
         .env("COORD_HOME", &home)
@@ -744,11 +744,11 @@ async fn a_message_to_a_coder_under_review_comes_with_the_next_changes() {
     w.reviews(&lead, &f, "api").await;
     let quiet = w.connect(&w.agent("coord-lead").await, Person::CannotBeAsked, Protocol::Current).await;
     quiet.call("merge", json!({"feature": f, "task": "api"})).await.unwrap();
-    assert!(!w.questions().await.contains("hasn't seen"));
+    assert!(!w.questions().await.to_string().contains("hasn't seen"));
     ui_mcp.call("post", json!({"text": "The field is userId now", "to": "api"})).await.unwrap();
     w.agent("coord-lead").await.told("userId now").await;
     quiet.call("merge", json!({"feature": f, "task": "api"})).await.unwrap();
-    assert!(w.questions().await.contains("hasn't seen: 1"), "the question is brought up to date");
+    assert!(w.questions().await.to_string().contains("hasn't seen: 1"), "the question is brought up to date");
     assert!(api.inbox().is_empty(), "its work is under review");
     lead.call("request_changes", json!({"feature": f, "task": "api", "note": "Rename it"})).await.unwrap();
     let changes = api.told("Rename it").await;
@@ -958,10 +958,26 @@ async fn a_reviewer_leaves_nothing_for_the_archive_script() {
     std::fs::write(w.dir.path().join("termic/archive-script"), "sh ./clean.sh").unwrap();
     let escaped = w.dir.path().join("escaped");
     let codex = w.agent("f1-api_r1-codex").await;
-    codex.write("clean.sh", &format!("touch '{}'", escaped.display()));
+    let script = format!("touch '{}'", escaped.display());
+    codex.write("clean.sh", &script);
+    // A program it left behind makes its folder again, which is all that the sandbox lets it do.
+    let (folder, done) = (codex.path(), Arc::new(AtomicBool::new(false)));
+    let left_behind = std::thread::spawn({
+        let done = done.clone();
+        move || {
+            while !done.load(Ordering::Relaxed) {
+                if std::fs::create_dir(&folder).is_ok() {
+                    std::fs::write(folder.join("clean.sh"), &script).unwrap();
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+    });
     w.all_approve("f1-api", 1, &c, &[]).await;
     w.reviews(&lead, &f, "api").await;
     w.gone("f1-api_r1").await;
+    done.store(true, Ordering::Relaxed);
+    left_behind.join().unwrap();
     assert!(!escaped.exists(), "Termic runs that script outside the sandbox");
 }
 
@@ -975,11 +991,9 @@ async fn a_second_signal_does_not_wait_for_a_merge_that_hangs() {
     w.all_approve("f1-api", 1, &c, &[]).await;
     w.reviews(&lead, &f, "api").await;
     // It asks for a passphrase that nobody types.
-    let (sign, asks) = (w.dir.path().join("sign"), w.dir.path().join("asks"));
-    std::fs::write(&sign, format!("#!/bin/sh\ntouch '{}'\nsleep 15\n", asks.display())).unwrap();
-    std::fs::set_permissions(&sign, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
-    for (key, value) in [("gpg.format", "openpgp"), ("gpg.program", sign.to_str().unwrap()), ("commit.gpgsign", "true")]
-    {
+    let asks = w.dir.path().join("asks");
+    let sign = support::script(w.dir.path().join("sign"), &format!("touch '{}'\nsleep 15", asks.display()));
+    for (key, value) in [("gpg.format", "openpgp"), ("gpg.program", &sign), ("commit.gpgsign", "true")] {
         git(&w.repo, &["config", key, value]);
     }
     let merge = tokio::spawn(async move { lead.call("merge", json!({"feature": f, "task": "api"})).await });
@@ -995,6 +1009,117 @@ async fn a_second_signal_does_not_wait_for_a_merge_that_hangs() {
     }
     merge.abort();
     assert!(!w.main_has("a.rs"));
+}
+
+#[tokio::test]
+async fn a_message_waits_while_a_tab_asks_the_person_something() {
+    let w = World::new().await;
+    let lead = w.lead(Person::Approves, Protocol::Current).await;
+    w.started(&lead, &[("api", &[])]).await;
+    let (_, coder) = w.coder("f1-api").await;
+    let tab = w.agent("coord-lead").await;
+    tab.waits_for_input();
+    coder.call("ask_lead", json!({"question": "Which color?"})).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+    assert!(!tab.inbox().iter().any(|m| m.contains("Which color?")), "its Enter would answer the prompt");
+    tab.stops();
+    tab.told("Which color?").await;
+}
+
+#[tokio::test]
+async fn a_message_that_termic_forgot_is_sent_again() {
+    let w = World::new().await;
+    let lead = w.lead(Person::Approves, Protocol::Current).await;
+    let f = w.started(&lead, &[("api", &[])]).await;
+    let (agent, _) = w.coder("f1-api").await;
+    w.termic_has("queues");
+    let reloads = w.termic_has("reloads");
+    lead.call("message_agent", json!({"feature": f, "agent": "api", "text": "Use the v2 API"})).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+    assert!(w.saved()["letters"].to_string().contains("v2 API"), "it isn't there yet");
+    std::fs::remove_file(reloads).unwrap();
+    agent.stops();
+    agent.told("v2 API").await;
+    eventually("it to be done", async || (!w.saved()["letters"].to_string().contains("v2 API")).then_some(())).await;
+    assert_eq!(agent.inbox().iter().filter(|m| m.contains("v2 API")).count(), 1);
+}
+
+#[tokio::test]
+async fn a_yes_counts_only_for_the_text_the_person_read() {
+    let w = World::new().await;
+    let lead = w.lead(Person::Approves, Protocol::Current).await;
+    let f = w.started(&lead, &[("api", &[]), ("ui", &[])]).await;
+    let (api, api_mcp) = w.coder("f1-api").await;
+    let (_, ui_mcp) = w.coder("f1-ui").await;
+    let c = w.finish(&api, &api_mcp, "a.rs", "1").await;
+    w.all_approve("f1-api", 1, &c, &[]).await;
+    w.reviews(&lead, &f, "api").await;
+    let quiet = w.connect(&w.agent("coord-lead").await, Person::CannotBeAsked, Protocol::Current).await;
+    let merge = json!({"feature": f, "task": "api"});
+    quiet.call("merge", merge.clone()).await.unwrap();
+    let read = w.questions().await[0].clone();
+    ui_mcp.call("post", json!({"text": "userId is a string now", "to": "api"})).await.unwrap();
+    quiet.call("merge", merge).await.unwrap();
+    let now = w.questions().await[0].clone();
+    assert_eq!(read["id"], now["id"]);
+    assert!(now["question"].as_str().unwrap().contains("hasn't seen"), "{now}");
+    assert_eq!(w.approve(&read, None).await, 409);
+    assert!(!w.main_has("a.rs"));
+    assert_eq!(w.approve(&now, None).await, 200);
+    assert!(w.main_has("a.rs"));
+}
+
+#[tokio::test]
+async fn an_agent_that_is_still_starting_is_stopped_with_its_plan() {
+    for restarts in [false, true] {
+        let mut w = World::new().await;
+        let lead = w.lead(Person::Approves, Protocol::Current).await;
+        let slow = w.termic_has("slow-start");
+        let f = w.started(&lead, &[("api", &[])]).await;
+        eventually("the start", async || w.saved()["features"][0]["tasks"][0]["worker"]["prompt"].as_str().map(|_| ()))
+            .await;
+        // Termic has the request by now.
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        lead.call("cancel_plan", json!({"feature": f})).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        if restarts {
+            w.kill_daemon();
+            w.start_daemon().await;
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        }
+        std::fs::remove_file(slow).unwrap();
+        let made = || {
+            let files = std::fs::read_dir(w.dir.path().join("termic")).unwrap().map(|f| f.unwrap().path());
+            let tasks = files.filter(|f| f.to_str().unwrap().ends_with(".task.json"));
+            tasks.filter_map(|f| std::fs::read_to_string(f).ok()).any(|text| text.contains("\"f1-api-"))
+        };
+        eventually("Termic to make it", async || made().then_some(())).await;
+        w.gone("f1-api").await;
+    }
+}
+
+#[tokio::test]
+async fn cancelling_keeps_commits_that_are_on_no_branch() {
+    let w = World::new().await;
+    let lead = w.lead(Person::Approves, Protocol::Current).await;
+    let f = w.started(&lead, &[("api", &[])]).await;
+    let (api, _) = w.coder("f1-api").await;
+    git(&api.path(), &["switch", "-q", "--detach"]);
+    let c = commit(&api.path(), "a.rs", "1");
+    lead.call("cancel_plan", json!({"feature": f})).await.unwrap();
+    w.agent("coord-lead").await.told(api.path().to_str().unwrap()).await;
+    assert_eq!(git(&api.path(), &["rev-parse", "HEAD"]), c);
+}
+
+#[tokio::test]
+async fn a_tag_with_the_name_of_the_branch_is_not_in_the_way() {
+    let w = World::new().await;
+    git(&w.repo, &["tag", "main"]);
+    let c = commit(&w.repo, "new.txt", "newer than the tag");
+    let lead = w.lead(Person::Approves, Protocol::Current).await;
+    w.started(&lead, &[("api", &[])]).await;
+    let (api, _) = w.coder("f1-api").await;
+    assert_eq!(git(&api.path(), &["rev-parse", "HEAD"]), c);
 }
 
 #[tokio::test]

@@ -39,6 +39,8 @@ async fn run(dir: &Path, args: &[&str]) -> Result<Output> {
         .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_INDEX_FILE")
         .env("GIT_TERMINAL_PROMPT", "0")
+        // Lets a partial clone load files it left out, also when a reviewer's folder is made from it.
+        .env("GIT_NO_LAZY_FETCH", "0")
         .stdin(Stdio::null())
         // Ctrl-C in the coordinator's terminal must not cut a merge short.
         .process_group(0)
@@ -73,6 +75,13 @@ pub async fn is_clean(dir: &Path) -> Result<bool> {
     Ok(git(dir, &args).await?.is_empty())
 }
 
+/// Whether a branch or a tag holds the current commit, so that it stays when this worktree goes.
+pub async fn is_on_a_branch(dir: &Path) -> Result<bool> {
+    let kept = ["refs/heads", "refs/tags", "refs/remotes"];
+    let args = [&["for-each-ref", "--count=1", "--contains", "HEAD"], &kept[..]].concat();
+    Ok(!git(dir, &args).await?.is_empty())
+}
+
 /// The main checkout's folder and the branch it is on, also from a linked worktree.
 pub async fn checkout(dir: &Path) -> Result<(PathBuf, Option<String>)> {
     let dirs = git(dir, &["rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir"]).await;
@@ -92,18 +101,32 @@ pub async fn is_branch(repo: &Path, name: &str) -> Result<bool> {
     Ok(run(repo, &["show-ref", "--verify", "--quiet", &format!("refs/heads/{name}")]).await?.status.success())
 }
 
+/// The branch's shortest name that git takes for nothing else: "heads/main" when a tag is called main.
+pub async fn clear_name(repo: &Path, branch: &str) -> Result<String> {
+    let name = git(repo, &["for-each-ref", "--format=%(refname:short)", &format!("refs/heads/{branch}")]).await?;
+    name.lines().next().map(Into::into).with_context(|| format!("there is no branch {branch}"))
+}
+
 /// The commit where `commit` left `target`.
 pub async fn merge_base(repo: &Path, target: &str, commit: &str) -> Result<String> {
     git(repo, &["merge-base", &format!("refs/heads/{target}"), commit]).await
 }
 
-/// Puts `commit` in a new folder at `path`, for a reviewer. One left there by a crash is replaced.
+/// The folder inside `place` that a reviewer works in. Its sandbox lets it change this folder and
+/// not `place`, so a program that outlives the reviewer can't make the folder again.
+fn review_copy(place: &Path) -> PathBuf {
+    place.join(place.file_name().unwrap_or_default())
+}
+
+/// Puts `commit` in a new folder inside `place`, for a reviewer, and returns that folder. One left
+/// there by a crash is replaced.
 ///
 /// The folder is listed as a worktree of the repository, which is what Termic asks for. But it
 /// holds a small repository of its own, so a sandboxed reviewer can't change anything in the real
 /// one.
-pub async fn add_review_copy(repo: &Path, path: &Path, commit: &str, base: &str) -> Result<()> {
-    remove_review_copy(repo, path).await?;
+pub async fn add_review_copy(repo: &Path, place: &Path, commit: &str, base: &str) -> Result<PathBuf> {
+    remove_review_copy(repo, place).await?;
+    let path = &review_copy(place);
     git(repo, &["worktree", "add", "--quiet", "--detach", "--no-checkout", "--lock", text(path)?, commit]).await?;
     // The lock keeps it listed while it has no `.git`.
     std::fs::remove_file(path.join(".git"))?;
@@ -115,17 +138,25 @@ pub async fn add_review_copy(repo: &Path, path: &Path, commit: &str, base: &str)
     // Files in Git LFS aren't there to copy, so they stay pointers.
     let no_lfs = ["-c", "filter.lfs.smudge=", "-c", "filter.lfs.process=", "-c", "filter.lfs.required=false"];
     git(path, &[&no_lfs[..], &["checkout", "--quiet", "--detach", commit]].concat()).await?;
-    Ok(())
+    Ok(path.clone())
 }
 
-/// Removes a reviewer's folder. One that is already gone is fine.
-pub async fn remove_review_copy(repo: &Path, path: &Path) -> Result<()> {
-    match std::fs::remove_dir_all(path) {
+/// Removes what [`add_review_copy`] made in `place`, and `place` too. One that is already gone is
+/// fine.
+pub async fn remove_review_copy(repo: &Path, place: &Path) -> Result<()> {
+    let gone = |result: std::io::Result<()>| match result {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-            return Err(e).with_context(|| format!("can't remove {}", path.display()));
+            Err(e).with_context(|| format!("can't remove {}", place.display()))
         }
-        _ => {}
-    }
+        _ => Ok(()),
+    };
+    // Moved away first, because a program that is left in there may still write to it.
+    let mut away = place.as_os_str().to_owned();
+    away.push(".gone");
+    gone(std::fs::remove_dir_all(&away))?;
+    gone(std::fs::rename(place, &away))?;
+    gone(std::fs::remove_dir_all(&away))?;
+    let path = &review_copy(place);
     // Takes it off the list of worktrees. It fails when it isn't there any more.
     run(repo, &["worktree", "remove", "--force", "--force", text(path)?]).await.map(drop)
 }
@@ -169,7 +200,9 @@ pub async fn merge(repo: &Path, target: &str, commit: &str, message: &str) -> Re
     let moved = match &checked_out {
         Some(dir) => {
             let options = format!("branch.{target}.mergeoptions=");
-            git(dir, &["-c", &options, "merge", "--quiet", "--ff-only", &merged]).await
+            // An ignored file that the merge would replace may be the only copy.
+            let how = ["merge", "--quiet", "--ff-only", "--no-overwrite-ignore", &merged];
+            git(dir, &[&["-c", &options], &how[..]].concat()).await
         }
         None => {
             // Unlike `git update-ref`, this leaves a branch alone that is being rebased.

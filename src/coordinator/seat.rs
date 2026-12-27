@@ -56,7 +56,7 @@ impl Seat {
 
     /// The agent that sits here, or one that may have been started though the coordinator never heard.
     pub fn agent(&self, f: &Feature, w: &Worker) -> Option<AgentRef> {
-        let unheard = || (w.watch.attempts > 0).then(|| AgentRef::named(self.agent_name(f, w)));
+        let unheard = || (w.prompt.is_some() || w.watch.attempts > 0).then(|| AgentRef::named(self.agent_name(f, w)));
         w.agent.clone().or_else(unheard)
     }
 

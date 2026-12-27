@@ -95,7 +95,8 @@ fn decision(answer: &Value) -> Decision {
 }
 
 fn form(question: &str) -> ElicitRequestParams {
-    let choices = EnumSchema::builder(vec!["approve".into(), "reject".into()]).title("Your decision").build();
+    // The one a stray Enter may pick comes first.
+    let choices = EnumSchema::builder(vec!["reject".into(), "approve".into()]).title("Your decision").build();
     let schema = ElicitationSchema::builder().required_enum_schema(DECISION, choices).build();
     ElicitRequestParams::FormElicitationParams {
         meta: None,

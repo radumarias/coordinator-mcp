@@ -205,6 +205,7 @@ async fn keep_board(mut process: Option<BoardProcess>, board: &Board, home: &Pat
 /// Shows the question and carries out the answer. A yes has to be typed by a person, so an agent
 /// that runs this command by mistake approves nothing.
 async fn decide(api: &Api, id: u32, approve: bool) -> Result<()> {
+    let mut nonce = None;
     if approve {
         let terminal = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
         ensure!(terminal, "approving needs a person at a terminal");
@@ -218,8 +219,9 @@ async fn decide(api: &Api, id: u32, approve: bool) -> Result<()> {
         let mut line = String::new();
         std::io::stdin().read_line(&mut line)?;
         ensure!(line.trim().eq_ignore_ascii_case("yes"), "nothing was approved. The question stays open");
+        nonce = Some(q.nonce);
     }
-    println!("{}", api.post(&format!("approvals/{id}"), &Decision { approve }).await?);
+    println!("{}", api.post(&format!("approvals/{id}"), &Decision { approve, nonce }).await?);
     Ok(())
 }
 

@@ -103,6 +103,8 @@ It isn't a wall against a hostile agent on your own account.
 - Termic's sandbox leaves some of your own files writable to agents, such as `~/.gitconfig` and `~/.zshrc`.
 - A project's archive script finds a reviewer's folder already gone, because Termic runs that script outside the sandbox.
 - Merges run none of the repository's git hooks.
+- While a tab asks you something, the coordinator types nothing into it. If a prompt opens in the instant between that look and the typing, the message can still answer it. For the coordinator's own questions, the first choice is therefore to reject.
+- A message that Termic lost is typed again. In rare cases an agent gets one twice, for example when you restart the coordinator while the message waits in Termic.
 - What the coordinator knows is in `~/.coord/state.json`. Board shows it. Changing a task on Board by hand changes nothing else.
 
 ## Other systems

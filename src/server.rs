@@ -32,6 +32,8 @@ pub struct NewLead {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Decision {
     pub approve: bool,
+    /// From the [`Question`] that was read. A yes needs it.
+    pub nonce: Option<String>,
 }
 
 /// What the `coord` command shows about a question before it asks for an answer.
@@ -39,6 +41,8 @@ pub struct Decision {
 pub struct Question {
     pub id: u32,
     pub question: String,
+    /// Another one for each text of the question.
+    pub nonce: String,
 }
 
 fn token(headers: &HeaderMap) -> &str {
@@ -108,13 +112,14 @@ pub fn router(coordinator: Arc<Coordinator>, home: &Path) -> Result<Router> {
             "/admin/approvals",
             get(async |State(c): State<Arc<Coordinator>>| {
                 let open = c.approvals().await;
-                Json(open.into_iter().map(|a| Question { id: a.id, question: a.question }).collect::<Vec<_>>())
+                let shown = open.into_iter().map(|a| Question { id: a.id, question: a.question, nonce: a.nonce });
+                Json(shown.collect::<Vec<_>>())
             }),
         )
         .route(
             "/admin/approvals/{id}",
             post(async |State(c): State<Arc<Coordinator>>, UrlPath(id): UrlPath<u32>, Json(d): Json<Decision>| {
-                finish(async move { c.decide_outside_chat(id, None, d.approve).await }).await
+                finish(async move { c.decide_outside_chat(id, d.nonce, d.approve).await }).await
             }),
         )
         .layer(middleware::from_fn_with_state(Arc::<str>::from(token_sha(&admin)), admin_door))

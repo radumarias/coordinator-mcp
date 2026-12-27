@@ -60,6 +60,11 @@ impl AgentRef {
     pub fn named(name: String) -> AgentRef {
         AgentRef { id: name.clone(), name, path: PathBuf::new() }
     }
+
+    /// Whether the coordinator never heard that it was started.
+    pub fn is_unheard(&self) -> bool {
+        self.path.as_os_str().is_empty()
+    }
 }
 
 /// Somebody at work on a task: its coder, or a reviewer of one commit.
@@ -485,12 +490,19 @@ impl Task {
             .collect())
     }
 
-    /// The commit that may be merged, given what the coder's worktree looks like now.
-    pub fn merge_gate(&self, head: &str, clean: bool) -> Result<String> {
+    /// The commit that may be merged into `target`, given what the coder's worktree looks like now.
+    pub fn merge_gate(&self, head: &str, clean: bool, target: &str) -> Result<String> {
         ensure!(self.phase != Phase::Merged, "task {} is already merged", self.key);
         ensure!(self.phase != Phase::Cancelled, "task {} was cancelled", self.key);
         let round = self.complete_round()?;
         ensure!(self.phase == Phase::Reviewed, "the coder is still working on changes to {}", self.key);
+        // They haven't seen everything that a merge would bring into another branch.
+        ensure!(
+            round.target == target,
+            "the reviewers compared it with {}, and work is merged into {target} now. Call request_changes with a note \
+             asking the coder to report again, and it gets three new reviews",
+            round.target
+        );
         ensure!(
             head == round.commit,
             "the code changed since the reviews: they are of {}, and the branch is at {head}",
@@ -507,19 +519,6 @@ impl Task {
             );
         }
         Ok(round.commit.clone())
-    }
-
-    /// Refuses when the reviewers compared the work with another branch, because they haven't seen
-    /// everything a merge would bring into this one.
-    pub fn reviewed_for(&self, target: &str) -> Result<()> {
-        let round = self.complete_round()?;
-        ensure!(
-            round.target == target,
-            "the reviewers compared it with {}, and work is merged into {target} now. Call request_changes with a note \
-             asking the coder to report again, and it gets three new reviews",
-            round.target
-        );
-        Ok(())
     }
 
     /// Goes back to coding and returns the findings to send: every open blocker, and `also`.
@@ -795,6 +794,8 @@ impl State {
     /// made.
     pub fn retire(&mut self, lead: &str, agent: AgentRef, reviewer: bool) {
         self.letters.retain(|l| !l.to.is(&agent));
+        // It may be there already, from before it was known.
+        self.retired.retain(|r| r.agent.name != agent.name);
         let repo = self.lead(lead).ok().map(|l| l.repo.clone());
         self.retired.push(Retired { agent, lead: lead.into(), review_of: repo.filter(|_| reviewer), attempts: 0 });
     }
@@ -813,11 +814,7 @@ impl State {
         ensure!(f.state == FeatureState::Running, "{} isn't running", f.id);
         match action {
             Action::Start { .. } => Ok(()),
-            Action::Merge { task, commit, target, .. } => {
-                let t = f.task(task)?;
-                t.merge_gate(commit, true)?;
-                t.reviewed_for(target)
-            }
+            Action::Merge { task, commit, target, .. } => f.task(task)?.merge_gate(commit, true, target).map(drop),
             Action::Waive { task, finding, reason, .. } => f.task(task)?.clone().waive(finding, reason),
         }
     }
