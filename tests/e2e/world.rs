@@ -157,10 +157,12 @@ impl World {
     }
 
     pub async fn start_daemon(&mut self) {
+        // Written once it listens.
+        let token = self.home().join("admin.token");
+        let _ = std::fs::remove_file(&token);
         let log = std::fs::File::options().create(true).append(true).open(self.dir.path().join("coord.log")).unwrap();
         self.daemon = Some(self.command().arg("serve").stdout(Stdio::null()).stderr(log).spawn().unwrap());
-        let port = self.port;
-        eventually("the coordinator", async || tokio::net::TcpStream::connect(("127.0.0.1", port)).await.ok()).await;
+        eventually("the coordinator", async || token.exists().then_some(())).await;
     }
 
     pub fn kill_daemon(&mut self) {
@@ -184,6 +186,11 @@ impl World {
 
     pub async fn coder(&self, name: &str) -> (Agent, Client) {
         let a = self.agent(name).await;
+        // Termic has it a moment before the coordinator has noted that.
+        eventually("the coordinator to know it", async || {
+            self.saved()["features"].to_string().contains(a.info["id"].as_str().unwrap()).then_some(())
+        })
+        .await;
         let c = self.connect(&a, Person::CannotBeAsked, Protocol::Current).await;
         (a, c)
     }
@@ -242,6 +249,25 @@ impl World {
         all
     }
 
+    /// What the coordinator saved.
+    pub fn saved(&self) -> Value {
+        serde_json::from_str(&std::fs::read_to_string(self.home().join("state.json")).unwrap()).unwrap()
+    }
+
+    pub fn board_client(&self) -> coordinator_mcp::board::Board {
+        coordinator_mcp::board::Board::new(&self.board.url, Some(self.board.config_home.clone()))
+    }
+
+    /// Waits until Board has a task for this key in this state, and returns its id there.
+    pub async fn on_board(&self, key: &str, state: &str) -> String {
+        let board = self.board_client();
+        eventually(&format!("{key} to be {state} on Board"), async || {
+            let id = self.saved()["board_ids"][key].as_str()?.to_string();
+            (board.task_state(&id).await.ok()? == state).then_some(id)
+        })
+        .await
+    }
+
     /// Drafts and approves a plan with these tasks: `(key, needs)`.
     pub async fn started(&self, lead: &Client, tasks: &[(&str, &[&str])]) -> String {
         let tasks: Vec<_> = tasks
@@ -266,7 +292,7 @@ impl World {
 
     /// Has the reviewers of one round write these reviews and stop.
     pub async fn review(&self, task: &str, round: u32, provider: &str, review: Value) {
-        let a = self.agent(&format!("{task}-r{round}-{provider}")).await;
+        let a = self.agent(&format!("{task}_r{round}-{provider}")).await;
         a.write("REVIEW.json", &review.to_string());
         a.stops();
     }
@@ -336,6 +362,14 @@ impl Agent {
     /// The person closes its tab, and keeps the task.
     pub fn closes(&self) {
         std::fs::write(self.file("state"), "inactive").unwrap();
+    }
+    /// The person gives its tab another name.
+    pub fn is_renamed(&self, name: &str) {
+        let mut info = self.info.clone();
+        info["name"] = json!(name);
+        let new = self.file("renamed");
+        std::fs::write(&new, info.to_string()).unwrap();
+        std::fs::rename(new, self.file("task.json")).unwrap();
     }
     /// The person archives it in Termic.
     pub fn is_archived(&self) {

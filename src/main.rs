@@ -155,7 +155,7 @@ async fn decide(api: &Api, id: u32, approve: bool) -> Result<()> {
             .into_iter()
             .find(|q| q.id == id)
             .with_context(|| format!("question {id} isn't waiting for an answer"))?;
-        print!("{}\n\nType yes to approve: ", plain(&q.question));
+        print!("{}\n\nType yes to approve: ", q.question);
         std::io::stdout().flush()?;
         let mut line = String::new();
         std::io::stdin().read_line(&mut line)?;
@@ -166,7 +166,7 @@ async fn decide(api: &Api, id: u32, approve: bool) -> Result<()> {
 }
 
 fn print_status(status: &Value) {
-    let text = |v: &Value| v.as_str().map_or_else(|| v.to_string(), str::to_string);
+    let text = |v: &Value| plain(&v.as_str().map_or_else(|| v.to_string(), str::to_string));
     let list = |v: &Value| v.as_array().cloned().unwrap_or_default();
     println!("Board: {}", text(&status["board"]));
     for f in list(&status["features"]) {
@@ -183,7 +183,7 @@ fn print_status(status: &Value) {
         println!("\nNothing needs you.");
     } else {
         println!("\nNeeds you:");
-        needs.iter().for_each(|n| println!("- {}", plain(&text(n))));
+        needs.iter().for_each(|n| println!("- {}", text(n)));
     }
 }
 

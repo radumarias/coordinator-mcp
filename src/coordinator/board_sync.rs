@@ -147,22 +147,34 @@ impl Coordinator {
         self.store.read(|s| s.claims.get(key).map(|h| h.claim.clone())).await
     }
 
-    /// Claims a task on Board for the agent about to start. Board refuses while a task it needs
-    /// is open.
+    /// Shows on Board that an agent is about to start on a task.
     pub(super) async fn take_task(&self, key: &str, who: &str) -> anyhow::Result<()> {
-        let id = self.board_id(key).await?;
-        let claim = match self.board.claim(&id, who).await {
-            Ok(claim) => claim,
-            // Only this agent may take it, so it was taken by an earlier attempt to start.
-            Err(BoardError::Refused { .. }) if self.board.task_state(&id).await? == "claimed" => return Ok(()),
-            Err(e) => return Err(e.into()),
+        if self.held(key).await.is_some() {
+            // From an earlier attempt to start it.
+            return Ok(());
+        }
+        let taken = match self.board_id(key).await {
+            Ok(id) => self.board.claim(&id, who).await,
+            Err(e) => Err(e),
         };
-        self.store
-            .update(|s| {
-                s.claims.insert(key.into(), HeldClaim { who: who.into(), claim, renewed: now() });
+        match taken {
+            Ok(claim) => {
+                let held = HeldClaim { who: who.into(), claim, renewed: now() };
+                self.store
+                    .update(|s| {
+                        s.claims.insert(key.into(), held);
+                        Ok(())
+                    })
+                    .await
+            }
+            Err(e @ BoardError::Refused { .. }) => {
+                // The plan says it is this agent's turn, so somebody changed the task by hand, or an
+                // earlier claim got lost in a crash.
+                tracing::warn!("Board won't show that {who} works on {key}: {e}");
                 Ok(())
-            })
-            .await
+            }
+            Err(e) => Err(e.into()),
+        }
     }
 
     pub(super) async fn renew_claims(&self) -> anyhow::Result<()> {

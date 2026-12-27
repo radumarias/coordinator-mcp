@@ -46,6 +46,8 @@ async fn a_task_can_be_held_for_an_answer_and_called_off() {
     assert_eq!(b.task_state(&id).await.unwrap(), "ready");
     b.cancel(&id, "plan cancelled").await.unwrap();
     assert_eq!(b.task_state(&id).await.unwrap(), "canceled");
+    let next = b.create_task(&task("k2", "review", "f1/ui", std::slice::from_ref(&id))).await.unwrap();
+    assert_eq!(b.task_state(&next).await.unwrap(), "ready", "it can't wait for a task that will never be done");
 }
 
 #[tokio::test]

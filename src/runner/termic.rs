@@ -17,7 +17,6 @@ use crate::store::{create_private_dir, write_private};
 use crate::text::plain;
 
 /// Termic's documented exit codes.
-const REFUSED: i32 = 1;
 const NEEDS_INPUT: i32 = 3;
 const NOT_RUNNING: i32 = 4;
 const TIMED_OUT: i32 = 7;
@@ -161,8 +160,7 @@ fn write_token_file(tokens: &Path, mcp: &McpAccess, spec: &StartSpec) -> Result<
     write_private(&token_file(tokens, &spec.name), content.to_string().as_bytes())
 }
 
-fn agent_ref(answer: &Value) -> Result<AgentRef> {
-    let task = &answer["task"];
+fn agent_ref(task: &Value) -> Result<AgentRef> {
     let field = |name: &str| {
         task[name].as_str().map(str::to_string).with_context(|| format!("termic left out the task's {name}"))
     };
@@ -175,19 +173,16 @@ impl AgentRunner for TermicRunner {
         if let Some(mcp) = &spec.mcp {
             write_token_file(&self.tokens, mcp, spec)?;
         }
-        agent_ref(&self.check(Some(&spec.repo), &new_args(spec, &self.tokens), Some(&plain(&spec.prompt))).await?)
+        let answer = self.check(Some(&spec.repo), &new_args(spec, &self.tokens), Some(&plain(&spec.prompt))).await?;
+        agent_ref(&answer["task"])
     }
 
-    async fn find(&self, name: &str, repo: &Path) -> Result<Option<Found>> {
-        let a = self.run(Some(repo), &strings(&["status", name, "--json"]), None, COMMAND_LIMIT).await?;
-        match a.code {
-            0 => {
-                let answer: Value = serde_json::from_str(&a.stdout)?;
-                Ok(Some(Found { agent: agent_ref(&answer)?, open: answer["task"]["work_state"] != "inactive" }))
-            }
-            REFUSED => Ok(None),
-            _ => Err(a.error("status")),
-        }
+    async fn find(&self, agent: &str) -> Result<Option<Found>> {
+        let answer = self.check(None, &strings(&["list", "--json"]), None).await?;
+        let tasks = answer["tasks"].as_array().context("termic list left out the tasks")?;
+        let found = ["id", "name"].iter().find_map(|field| tasks.iter().find(|t| t[field] == agent));
+        let Some(task) = found else { return Ok(None) };
+        Ok(Some(Found { agent: agent_ref(task)?, open: task["work_state"] != "inactive" }))
     }
 
     async fn send(&self, agent: &str, text: &str) -> Result<()> {

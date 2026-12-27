@@ -48,9 +48,9 @@ impl Seat {
         }
     }
 
-    /// The name of its agent. A coder keeps its agent through all rounds.
+    /// The name of its agent. A coder keeps its agent through all rounds. No task key holds a `_`.
     pub fn agent_name(&self, f: &Feature) -> String {
-        let reviewer = self.reviewer.map(|p| format!("-r{}-{}", self.round, p.slug())).unwrap_or_default();
+        let reviewer = self.reviewer.map(|p| format!("_r{}-{}", self.round, p.slug())).unwrap_or_default();
         format!("{}-{}{reviewer}-{}", self.feature, self.task, f.uid)
     }
 

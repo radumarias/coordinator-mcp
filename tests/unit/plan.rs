@@ -40,7 +40,7 @@ fn fewer_than_three_different_reviewers_is_refused() {
 #[test]
 fn a_plan_needs_tasks_with_usable_keys() {
     assert!(build(draft(vec![])).is_err());
-    for bad in ["", "API", "1api", "a/b", "../x", "a b", "-x", "x-", &"a".repeat(41)] {
+    for bad in ["", "API", "1api", "a/b", "../x", "a b", "-x", "x-", "a_b", &"a".repeat(41)] {
         assert!(build(draft(vec![task(bad, &[])])).is_err(), "{bad:?} was accepted");
     }
     assert!(build(draft(vec![task("api", &[]), task("api", &[])])).is_err());
@@ -62,10 +62,4 @@ fn antigravity_cannot_be_the_coder_yet() {
     t.coder = Some(Provider::Antigravity);
     let err = build(draft(vec![t])).unwrap_err().to_string();
     assert!(err.contains("Antigravity"), "{err}");
-}
-
-#[test]
-fn a_task_cannot_take_a_reviewers_name() {
-    assert!(build(draft(vec![task("api-r1-codex", &[])])).is_err());
-    assert!(build(draft(vec![task("add-codex", &[])])).is_ok());
 }

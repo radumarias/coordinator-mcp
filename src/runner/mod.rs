@@ -3,7 +3,7 @@
 
 pub mod termic;
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::Result;
@@ -63,8 +63,9 @@ pub struct Found {
 #[async_trait]
 pub trait AgentRunner: Send + Sync {
     async fn start(&self, spec: &StartSpec) -> Result<AgentRef>;
-    /// The agent with this name, unless it was never started or is archived.
-    async fn find(&self, name: &str, repo: &Path) -> Result<Option<Found>>;
+    /// The agent with this id or name, unless it was never started or is archived. A person can
+    /// change its name.
+    async fn find(&self, agent: &str) -> Result<Option<Found>>;
     /// Types a message to the agent once it has finished its current step.
     async fn send(&self, agent: &str, text: &str) -> Result<()>;
     async fn wait(&self, agent: &str, limit: Duration) -> Result<WaitOutcome>;

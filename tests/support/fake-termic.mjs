@@ -3,7 +3,7 @@
 // FAKE_TERMIC_DIR and makes real git worktrees, but starts no agent: the test plays the agents
 // by writing files and setting each task's state.
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync, appendFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync, appendFileSync } from "node:fs";
 import { join } from "node:path";
 
 const root = process.env.FAKE_TERMIC_DIR;
@@ -16,7 +16,11 @@ function fail(code, message) {
 }
 const git = (cwd, ...args) => execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
 const tasks = () => readdirSync(root).filter((f) => f.endsWith(".task.json")).map((f) => JSON.parse(readFileSync(join(root, f), "utf8")));
-const save = (task) => writeFileSync(join(root, `${task.id}.task.json`), JSON.stringify(task, null, 2));
+const save = (task) => {
+  const file = join(root, `${task.id}.task.json`);
+  writeFileSync(`${file}.new`, JSON.stringify(task, null, 2));
+  renameSync(`${file}.new`, file);
+};
 const state = (id, value) => writeFileSync(join(root, `${id}.state`), value);
 const find = (sel) => tasks().find((t) => !t.archived && (t.id === sel || t.name === sel)) ?? fail(1, `no task "${sel}"`);
 const workState = (t) => readFileSync(join(root, `${t.id}.state`), "utf8").trim();
@@ -57,6 +61,7 @@ if (verb === "new") {
   console.log(JSON.stringify({ task_id: t.id }));
 } else if (verb === "wait") {
   const t = find(words[0]);
+  if (workState(t) === "inactive") fail(1, "no agent is open in this task");
   const until = Date.now() + parseInt(flags["--timeout"]) * 1000;
   for (;;) {
     if (JSON.parse(readFileSync(join(root, `${t.id}.task.json`), "utf8")).archived) fail(1, "the task is gone");
@@ -67,9 +72,9 @@ if (verb === "new") {
     if (Date.now() > until) { console.log(JSON.stringify({ task_id: t.id, outcome: "timeout" })); process.exit(7); }
     await new Promise((r) => setTimeout(r, 25));
   }
-} else if (verb === "status") {
-  const t = find(words[0]);
-  console.log(JSON.stringify({ task: { ...summary(t), work_state: workState(t), sandbox: "off", sessions: 0 } }));
+} else if (verb === "list") {
+  const live = tasks().filter((t) => !t.archived);
+  console.log(JSON.stringify({ tasks: live.map((t) => ({ ...summary(t), work_state: workState(t) })) }));
 } else if (verb === "archive") {
   if (!flags["--yes"]) fail(1, "needs --yes");
   const t = find(words[0]);

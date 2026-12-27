@@ -8,7 +8,7 @@ use std::io::{BufRead, BufReader, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::{Deserialize, Serialize};
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
@@ -36,6 +36,10 @@ fn command(dir: &Path, args: &[&str]) -> std::process::Command {
     command
         .current_dir(dir)
         .args(["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "submodule.recurse=false"])
+        // Collecting garbage can run programs too.
+        .args(["-c", "gc.auto=0", "-c", "maintenance.auto=false"])
+        // A cache of what commits hold, which nothing checks against them.
+        .args(["-c", "core.commitGraph=false"])
         .args(args)
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
@@ -68,8 +72,8 @@ fn text(path: &Path) -> Result<&str> {
     path.to_str().with_context(|| format!("{} isn't valid UTF-8", path.display()))
 }
 
-/// The repository's settings that make git run a program, as they were when the person vouched for
-/// them. Only a hash, because settings can hold secrets.
+/// The repository's settings that could make git run a program, as they were when the person
+/// vouched for them. Only a hash, because settings can hold secrets.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Trusted(String);
 
@@ -80,7 +84,7 @@ impl Trusted {
         // Each setting is two fields: its scope, and its key and value.
         let mut fields = all.split('\0');
         while let (Some(scope), Some(setting)) = (fields.next(), fields.next()) {
-            if matches!(scope, "local" | "worktree") && runs_a_program(setting) {
+            if matches!(scope, "local" | "worktree") && !is_harmless(setting) {
                 hash.update(setting);
                 hash.update([0]);
             }
@@ -91,17 +95,38 @@ impl Trusted {
     async fn check(&self, dir: &Path) -> Result<()> {
         ensure!(
             *self == Trusted::now(dir).await?,
-            "the git settings of this repository changed, and git would run other programs than before (see filter, \
-             merge, diff, gpg and include in .git/config). If the person changed that, they can run coord lead again \
-             to accept it"
+            "the git settings of this repository changed, and git might run other programs than before (see \
+             .git/config). If the person changed that, they can run coord lead again to accept it"
         );
         Ok(())
     }
 }
 
-/// Whether git runs a program because of this setting, given what [`command`] switches off.
-/// `setting` is a key, a line break and a value.
-fn runs_a_program(setting: &str) -> bool {
+/// Whether git runs nothing new because of this setting, given what [`command`] switches off.
+/// `setting` is a key, a line break and a value. A setting that isn't known here counts as a risk.
+fn is_harmless(setting: &str) -> bool {
+    // What git and everyday tools write while people work.
+    const SECTIONS: [&str; 18] = [
+        "advice.",
+        "branch.",
+        "color.",
+        "column.",
+        "fetch.",
+        "gitflow.",
+        "gui.",
+        "init.",
+        "log.",
+        "maintenance.",
+        "pull.",
+        "push.",
+        "rebase.",
+        "remote.",
+        "rerere.",
+        "status.",
+        "submodule.",
+        "user.",
+    ];
+    const KEYS: [&str; 4] = ["core.hookspath", "core.fsmonitor", "core.untrackedcache", "lfs.repositoryformatversion"];
     // What `git lfs install --local` writes.
     const LFS: [&str; 4] = [
         "filter.lfs.clean\ngit-lfs clean -- %f",
@@ -109,9 +134,11 @@ fn runs_a_program(setting: &str) -> bool {
         "filter.lfs.process\ngit-lfs filter-process",
         "filter.lfs.required\ntrue",
     ];
-    const SECTIONS: [&str; 9] =
-        ["filter.", "merge.", "diff.", "gpg.", "commit.", "include.", "includeif.", "trailer.", "hook."];
-    SECTIONS.iter().any(|s| setting.starts_with(s)) && !LFS.contains(&setting)
+    let key = setting.split('\n').next().unwrap_or_default();
+    SECTIONS.iter().any(|s| key.starts_with(s))
+        || KEYS.contains(&key)
+        || LFS.contains(&setting)
+        || (key.starts_with("lfs.http") && key.ends_with(".access"))
 }
 
 pub async fn head(dir: &Path) -> Result<String> {
@@ -152,12 +179,18 @@ pub async fn add_review_worktree(repo: &Path, path: &Path, commit: &str, trusted
     Ok(())
 }
 
-/// Removes a worktree and whatever is in it. One that is already gone is fine.
+/// Removes a worktree of ours and whatever is in it. One that is already gone is fine.
 pub async fn remove_worktree(repo: &Path, path: &Path) -> Result<()> {
-    if path.exists() {
-        git(repo, &["worktree", "remove", "--force", "--force", text(path)?]).await?;
+    // Git refuses to remove one that an agent damaged.
+    match std::fs::remove_dir_all(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            return Err(e).with_context(|| format!("can't remove {}", path.display()));
+        }
+        _ => {}
     }
-    git(repo, &["worktree", "prune"]).await?;
+    // Fails when git doesn't know it any more. `git worktree prune` would clean up more, but it
+    // follows links that an agent can plant in `.git`.
+    let _ = run(repo, &["worktree", "remove", "--force", "--force", text(path)?]).await?;
     Ok(())
 }
 
@@ -176,65 +209,70 @@ async fn worktree_of(repo: &Path, branch: &str) -> Result<Option<PathBuf>> {
     Ok(None)
 }
 
-/// Merges `commit` into `target` with a merge commit, and returns where `target` is then.
+/// Merges `commit` into `target` with a merge commit, and returns that.
 ///
-/// The merge happens in the worktree that has `target` checked out, so its files stay in step, or
-/// in a temporary one at `scratch`. It never touches uncommitted work, and one that conflicts is
-/// undone.
+/// The merge is made without touching any files. Then `target` moves to it, along with the files
+/// of the worktree that has it checked out. Uncommitted work there stops it.
 pub async fn merge(
     repo: &Path,
     target: &str,
     commit: &str,
     message: &str,
-    scratch: &Path,
     trusted: &Trusted,
 ) -> Result<String, MergeError> {
     trusted.check(repo).await?;
-    // One that was cut off left its worktree behind.
-    remove_worktree(repo, scratch).await?;
-    let base = merge_base(repo, target, commit).await?;
-    check_objects(repo, &[commit, &format!("refs/heads/{target}"), &base]).await?;
-    let checked_out = worktree_of(repo, target).await?;
-    let temporary = checked_out.is_none();
-    let dir = match checked_out {
-        Some(dir) => dir,
-        None => {
-            git(repo, &["worktree", "add", "--quiet", text(scratch)?, target]).await?;
-            scratch.to_path_buf()
-        }
-    };
-    let result = merge_in(&dir, commit, message, trusted).await;
-    if temporary {
-        remove_worktree(repo, scratch).await?;
+    let checked_out = worktree_of(repo, target).await?.filter(|dir| dir.exists());
+    if let Some(dir) = &checked_out
+        && !is_clean(dir, trusted).await?
+    {
+        return Err(MergeError::Dirty(dir.clone()));
     }
-    result
+    let branch = format!("refs/heads/{target}");
+    let old = git(repo, &["rev-parse", "--verify", &branch]).await?;
+    let bases = git(repo, &["merge-base", "--all", &old, commit]).await?;
+    check_objects(repo, &[&[commit, &old], bases.lines().collect::<Vec<_>>().as_slice()].concat()).await?;
+    let merged = merge_commit(repo, &old, commit, message).await?;
+    match checked_out {
+        Some(dir) => {
+            let options = format!("branch.{target}.mergeoptions=");
+            let moved = git(&dir, &["-c", &options, "merge", "--quiet", "--ff-only", &merged]).await;
+            moved.with_context(|| format!("can't bring {target} to the merge"))?;
+            if head(&dir).await? != merged {
+                return Err(anyhow!("git merge didn't bring {target} to {merged}").into());
+            }
+        }
+        None => drop(git(repo, &["update-ref", "-m", message, &branch, &merged, &old]).await?),
+    }
+    Ok(merged)
 }
 
-async fn merge_in(dir: &Path, commit: &str, message: &str, trusted: &Trusted) -> Result<String, MergeError> {
-    if !is_clean(dir, trusted).await? {
-        return Err(MergeError::Dirty(dir.to_path_buf()));
+/// Makes the merge commit. No branch points to it yet.
+async fn merge_commit(repo: &Path, target: &str, commit: &str, message: &str) -> Result<String, MergeError> {
+    let out = run(repo, &["merge-tree", "--write-tree", "--name-only", "--no-messages", target, commit]).await?;
+    let said = String::from_utf8_lossy(&out.stdout);
+    let mut lines = said.lines();
+    let tree = lines.next().unwrap_or_default();
+    match out.status.code() {
+        Some(0) => {}
+        Some(1) if !tree.is_empty() => return Err(MergeError::Conflict(lines.collect::<Vec<_>>().join(", "))),
+        _ => {
+            let why = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(MergeError::Other(anyhow!("git merge-tree failed: {why}")));
+        }
     }
-    let out = run(dir, &["merge", "--no-ff", "-m", message, commit]).await?;
-    if out.status.success() {
-        return Ok(head(dir).await?);
+    let mut args = vec!["commit-tree", tree, "-p", target, "-p", commit, "-m", message];
+    // Unlike `git merge`, this signs only when it is told to.
+    if git(repo, &["config", "--type=bool", "--default=false", "--get", "commit.gpgsign"]).await? == "true" {
+        args.push("-S");
     }
-    let conflicts = git(dir, &["diff", "--name-only", "--diff-filter=U"]).await?;
-    // Fails when the merge never started, and then there is nothing to undo.
-    let _ = run(dir, &["merge", "--abort"]).await?;
-    if conflicts.is_empty() {
-        let said = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        return Err(MergeError::Other(anyhow::anyhow!("git merge failed: {said}")));
-    }
-    Err(MergeError::Conflict(conflicts.lines().collect::<Vec<_>>().join(", ")))
+    Ok(git(repo, &args).await?)
 }
 
 /// Makes sure that everything in these commits is what its hash says. Git doesn't check that when
 /// it merges, and an agent could have swapped a file in the object store.
 async fn check_objects(repo: &Path, commits: &[&str]) -> Result<()> {
-    let list = run(repo, &[&["rev-list", "--objects", "--no-walk"], commits].concat()).await?;
-    ensure!(list.status.success(), "git rev-list failed: {}", String::from_utf8_lossy(&list.stderr).trim());
-    let list = String::from_utf8_lossy(&list.stdout);
-    let ids: String = list.lines().filter_map(|l| l.split(' ').next()).flat_map(|id| [id, "\n"]).collect();
+    let ids =
+        git(repo, &[&["rev-list", "--objects", "--no-object-names", "--no-walk"], commits].concat()).await? + "\n";
     let mut input = tempfile::tempfile()?;
     input.write_all(ids.as_bytes())?;
     input.rewind()?;

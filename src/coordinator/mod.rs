@@ -29,6 +29,7 @@ use crate::prompts;
 use crate::review::ReviewFolder;
 use crate::runner::{AgentRunner, McpAccess, Place, StartSpec};
 use crate::store::Store;
+use crate::text::plain;
 use seat::Seat;
 
 /// The profile the coordinator writes under on Board.
@@ -177,10 +178,15 @@ impl Coordinator {
         let known = self.store.read(|s| s.leads.iter().find(|l| l.repo == repo).cloned()).await;
         if let Some(lead) = &known
             && let Some(agent) = &lead.agent
-            && let Some(found) = self.runner.find(&agent.name, &repo).await?
+            && let Some(found) = self.runner.find(&agent.id).await?
         {
             let moved = target.is_some_and(|t| t != lead.target);
-            ensure!(!moved, "the lead in the Termic tab {} merges into {}. Archive it first", agent.name, lead.target);
+            ensure!(
+                !moved,
+                "the lead in the Termic tab {} merges into {}. Archive it first",
+                found.agent.name,
+                lead.target
+            );
             self.change(|s| {
                 if let Some(l) = s.leads.iter_mut().find(|l| l.id == lead.id) {
                     l.git = trusted;
@@ -192,7 +198,7 @@ impl Coordinator {
             })
             .await?;
             let how = if found.open { "is already running" } else { "is coming back" };
-            return Ok(format!("The lead for this repository {how}, in the Termic tab {}.", agent.name));
+            return Ok(format!("The lead for this repository {how}, in the Termic tab {}.", found.agent.name));
         }
         let token = new_token();
         let lead = self
@@ -325,6 +331,7 @@ impl Coordinator {
                     return Ok(a.clone());
                 }
                 s.next_approval += 1;
+                let question = plain(&question);
                 let approval =
                     Approval { id: s.next_approval, lead: lead.into(), action, question, nonce: new_token() };
                 s.approvals.push(approval.clone());
@@ -368,6 +375,10 @@ impl Coordinator {
         let reviewed = t.round().map(|r| r.commit.clone()).unwrap_or_default();
         t.merge_gate(&reviewed, true)?;
         let agent = t.worker.agent.as_ref().context("the coder is gone")?;
+        if !agent.path.exists() {
+            // Its tab was archived. What was reviewed can't have changed.
+            return Ok((t, reviewed));
+        }
         let clean = git::is_clean(&agent.path, &trusted).await?;
         let commit = t.merge_gate(&git::head(&agent.path).await?, clean)?;
         Ok((t, commit))
@@ -500,11 +511,6 @@ impl Coordinator {
         std::mem::forget(self.merging.lock().await);
     }
 
-    /// The folder for merges into a branch that nobody has checked out. One merge runs at a time.
-    fn merge_folder(&self, lead: &Lead) -> PathBuf {
-        self.home.join("worktrees").join(format!("merge-{}", lead.id))
-    }
-
     async fn merge(&self, lead: &str, feature: &str, task: &str, commit: &str, target: &str) -> Result<String> {
         let _one_at_a_time = self.merging.lock().await;
         let (t, now) = self.mergeable(lead, feature, task).await?;
@@ -512,8 +518,7 @@ impl Coordinator {
         let (l, f) = self.store.read(|s| anyhow::Ok((s.lead(lead)?.clone(), s.feature(feature)?.clone()))).await?;
         let trailer = format!("Coordinator-Task: {}/{task}", f.channel());
         let message = format!("Merge {task}: {}\n\n{}\n\n{trailer}", t.title, f.title);
-        let scratch = self.merge_folder(&l);
-        let merged = git::merge(&l.repo, target, commit, &message, &scratch, &l.git).await.map_err(|e| match e {
+        let merged = git::merge(&l.repo, target, commit, &message, &l.git).await.map_err(|e| match e {
             MergeError::Dirty(dir) => anyhow::anyhow!(
                 "{} is checked out in {} with uncommitted changes. The person has to commit or stash them first",
                 target,

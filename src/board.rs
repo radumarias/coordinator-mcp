@@ -229,7 +229,7 @@ impl Board {
 
     pub async fn create_task(&self, t: &NewTask<'_>) -> Result<String> {
         let principal = self.session().await?.principal;
-        let body = json!({
+        let mut body = json!({
             "id": t.idempotency,
             "channel": t.channel,
             "text": shorten(t.text, MAX_TEXT),
@@ -237,7 +237,13 @@ impl Board {
             "for": self.actor(&principal, t.assignee),
             "needs": t.needs,
         });
-        Ok(string(&self.post_json("/tasks", None, body).await?["task"]["id"]))
+        let mut made = self.post_json("/tasks", None, body.clone()).await;
+        if matches!(&made, Err(BoardError::Refused { code, .. }) if code == "invalid_needs") {
+            // Somebody cancelled a task it needs, so on Board it would wait for ever.
+            body["needs"] = json!([]);
+            made = self.post_json("/tasks", None, body).await;
+        }
+        Ok(string(&made?["task"]["id"]))
     }
 
     async fn task_write(&self, id: &str, verb: &str, who: Option<&str>, body: Value) -> Result<Value> {

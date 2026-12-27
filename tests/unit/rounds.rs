@@ -207,3 +207,25 @@ fn nothing_left_to_change_brings_the_reviewed_commit_back() {
     assert!(t.settle(C1));
     assert_eq!(t.merge_gate(C1, true).unwrap(), C1);
 }
+
+#[test]
+fn what_the_lead_asked_for_on_top_needs_a_new_commit() {
+    let mut t = reviewed_with_a_blocker();
+    let (blocker, nit) = (t.open_blockers()[0].id.clone(), t.open_minor()[0].id.clone());
+    let mut with_a_note = t.clone();
+    t.request_changes(&[nit], None).unwrap();
+    with_a_note.request_changes(&[], Some("also rename it")).unwrap();
+    for mut t in [t, with_a_note] {
+        t.waive(&blocker, "intended").unwrap();
+        assert!(!t.settle(C1), "more than the blocker went back");
+        assert!(t.open_round(C1, &ALL).unwrap_err().to_string().contains("new commit"));
+        t.open_round(C2, &ALL).unwrap();
+        for p in ALL {
+            t.submit_review(p, block(C2, "race")).unwrap();
+        }
+        let ids = t.previous_ids();
+        t.request_changes(&[], None).unwrap();
+        ids.iter().for_each(|id| t.waive(id, "intended").unwrap());
+        assert!(t.settle(C2), "only blockers went back this time");
+    }
+}

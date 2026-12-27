@@ -150,6 +150,8 @@ pub struct Task {
     pub token_sha: Option<String>,
     pub rounds: Vec<Round>,
     pub findings: Vec<Finding>,
+    /// Whether the lead sent it back for more than the blocking findings.
+    pub more_to_change: bool,
     pub merged: Option<String>,
 }
 
@@ -253,7 +255,7 @@ impl Feature {
         for (i, t) in draft.tasks.iter().enumerate() {
             ensure!(
                 valid_key(&t.key),
-                "{:?} isn't a usable task key: start with a lowercase letter, then letters, digits or dashes, 40 at most, and not a reviewer's name such as api-r1-codex",
+                "{:?} isn't a usable task key: start with a lowercase letter, then letters, digits or dashes, 40 at most",
                 t.key
             );
             ensure!(!draft.tasks[..i].iter().any(|o| o.key == t.key), "two tasks are called {}", t.key);
@@ -288,6 +290,7 @@ impl Feature {
                 token_sha: None,
                 rounds: vec![],
                 findings: vec![],
+                more_to_change: false,
                 merged: None,
             })
             .collect();
@@ -329,13 +332,7 @@ impl Feature {
 }
 
 fn valid_key(key: &str) -> bool {
-    // `api-r1-codex` is the name of a reviewer of `api`.
-    let reviewer = Provider::ALL.iter().any(|p| {
-        let round = key.strip_suffix(p.slug()).and_then(|k| k.strip_suffix('-')).and_then(|k| k.rsplit_once("-r"));
-        round.is_some_and(|(_, n)| n.parse::<u32>().is_ok())
-    });
-    !reviewer
-        && key.len() <= 40
+    key.len() <= 40
         && key.starts_with(|c: char| c.is_ascii_lowercase())
         && !key.ends_with('-')
         && key.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
@@ -486,22 +483,25 @@ impl Task {
             .filter(|f| f.is_open(Severity::Blocking) || (f.is_open(Severity::Minor) && also.contains(&f.id)))
             .cloned()
             .collect();
+        let has_note = note.is_some_and(|n| !n.trim().is_empty());
         ensure!(
-            !send.is_empty() || note.is_some_and(|n| !n.trim().is_empty()),
+            !send.is_empty() || has_note,
             "no finding is blocking: name the findings to fix, or say what to change"
         );
         for f in self.findings.iter_mut().filter(|f| f.is_open(Severity::Minor) && also.contains(&f.id)) {
             f.status = FindingStatus::Sent;
         }
+        self.more_to_change = has_note || send.iter().any(|f| f.severity == Severity::Minor);
         self.phase = Phase::Coding;
         Ok(send)
     }
 
-    /// Goes back to the reviews of `head` when the coder has nothing left to change: every
-    /// blocking finding was accepted in the meantime. Returns whether that was so.
+    /// Goes back to the reviews of `head` when the coder has nothing left to change: only blocking
+    /// findings were sent back, and all were accepted since. Returns whether that was so.
     pub fn settle(&mut self, head: &str) -> bool {
         let reviewed = self.round().is_some_and(|r| r.commit == head);
-        let settled = self.phase == Phase::Coding && reviewed && self.open_blockers().is_empty();
+        let settled =
+            self.phase == Phase::Coding && reviewed && !self.more_to_change && self.open_blockers().is_empty();
         if settled {
             self.phase = Phase::Reviewed;
         }

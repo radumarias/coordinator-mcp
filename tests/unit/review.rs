@@ -73,10 +73,8 @@ fn half_written_or_oversized_files_are_refused() {
 }
 
 #[test]
-fn a_review_cannot_carry_terminal_control_codes() {
-    let v = json!({"commit": COMMIT, "verdict": "request_changes", "summary": "a\u{1b}[201~b\nc",
-                   "findings": [{"severity": "blocking", "title": "x\u{3}y", "detail": "\u{9b}z"}]});
-    let r = parse(v, &[]).unwrap();
-    assert_eq!(r.summary, "a[201~b\nc");
-    assert_eq!((r.findings[0].title.as_str(), r.findings[0].detail.as_str()), ("xy", "z"));
+fn a_reviewer_hears_where_its_json_is_wrong() {
+    let text = "{\"commit\": \"x\",\n \"verdict\": \"maybe\"}";
+    let err = format!("{:#}", ReviewDoc::parse(text, COMMIT, &[]).unwrap_err());
+    assert!(err.contains("line 2"), "{err}");
 }

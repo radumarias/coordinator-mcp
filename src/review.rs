@@ -4,7 +4,6 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 use crate::text::plain;
 
@@ -78,9 +77,7 @@ impl ReviewDoc {
     /// what to correct, because it goes back to the reviewer.
     pub fn parse(text: &str, commit: &str, previous: &[String]) -> Result<ReviewDoc> {
         ensure!(text.len() <= MAX_FILE_BYTES, "the file is too large (over {} KB)", MAX_FILE_BYTES / 1024);
-        let mut json: Value = serde_json::from_str(text).context("it isn't valid review JSON")?;
-        make_plain(&mut json);
-        let doc: ReviewDoc = serde_json::from_value(json).context("it isn't valid review JSON")?;
+        let doc: ReviewDoc = serde_json::from_str(text).context("it isn't valid review JSON")?;
         ensure!(doc.commit == commit, "\"commit\" must be {commit}, the commit under review");
         ensure!(!doc.summary.trim().is_empty(), "\"summary\" is empty");
         for id in previous {
@@ -102,15 +99,6 @@ impl ReviewDoc {
             }
             _ => Ok(doc),
         }
-    }
-}
-
-fn make_plain(value: &mut Value) {
-    match value {
-        Value::String(s) => *s = plain(s),
-        Value::Array(all) => all.iter_mut().for_each(make_plain),
-        Value::Object(all) => all.values_mut().for_each(make_plain),
-        _ => {}
     }
 }
 

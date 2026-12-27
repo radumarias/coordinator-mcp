@@ -1,6 +1,7 @@
 //! The background work: starts agents when their turn comes, watches them, collects reviews,
 //! delivers messages, and stops agents whose work is over.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -74,7 +75,6 @@ fn jobs(s: &State, retry_ms: u64) -> Vec<Job> {
 impl Coordinator {
     /// Runs until the program ends.
     pub async fn run(self: Arc<Self>) {
-        self.clean_up_merges().await;
         loop {
             if let Err(e) = self.tick().await {
                 tracing::error!("{e:#}");
@@ -83,16 +83,6 @@ impl Coordinator {
             tokio::select! {
                 () = pause => {}
                 () = self.wake.notified() => {}
-            }
-        }
-    }
-
-    /// A merge that was cut off keeps the branch checked out in its folder.
-    async fn clean_up_merges(&self) {
-        let _no_merge = self.merging.lock().await;
-        for lead in self.store.read(|s| s.leads.clone()).await {
-            if let Err(e) = git::remove_worktree(&lead.repo, &self.merge_folder(&lead)).await {
-                tracing::warn!("{e:#}");
             }
         }
     }
@@ -160,7 +150,7 @@ impl Coordinator {
         self.take_task(&seat.board_key(), &seat.profile()).await?;
         // It may be there already, if the coordinator went down just after starting it.
         let name = seat.agent_name(&f);
-        let agent = match self.runner.find(&name, &lead.repo).await? {
+        let agent = match self.runner.find(&name).await? {
             Some(found) => found.agent,
             None => {
                 let spec = match seat.reviewer {
@@ -218,7 +208,7 @@ impl Coordinator {
     ) -> Result<StartSpec> {
         self.check_isolation()?;
         let commit = &t.round().context("no round is open")?.commit;
-        let path = self.home.join("worktrees").join(&name);
+        let path = self.review_folder(&name);
         git::add_review_worktree(&lead.repo, &path, commit, &lead.git).await?;
         ReviewFolder(path.clone()).clear();
         let base = git::merge_base(&lead.repo, &lead.target, commit).await?;
@@ -232,6 +222,11 @@ impl Coordinator {
             sandboxed: true,
             yolo: true,
         })
+    }
+
+    /// The folder a reviewer works in.
+    fn review_folder(&self, agent: &str) -> PathBuf {
+        self.home.join("worktrees").join(agent)
     }
 
     // Watching.
@@ -255,19 +250,25 @@ impl Coordinator {
                     Some(problem) => reminder = prompts::remind_reviewer(&problem),
                 }
             }
+            let outcome = match outcome {
+                Ok(outcome) => Ok(outcome),
+                Err(e) => match self.runner.find(&agent.id).await {
+                    Ok(None) if seat.reviewer.is_some() => return self.vacate(seat, &agent).await,
+                    Ok(None) => Err(
+                        "was archived in Termic. Its branch is still there. To go on, cancel the plan and draft a new one"
+                            .to_string(),
+                    ),
+                    // Its tab was closed. A reminder opens it again.
+                    Ok(Some(found)) if !found.open => Ok(WaitOutcome::Stopped),
+                    _ => Err(format!("can't be watched: {e:#}")),
+                },
+            };
             let Some((_, watch)) = self.watched(seat).await else { return Ok(()) };
             let idle = idle_since.elapsed().min(Duration::from_millis(now().saturating_sub(watch.since)));
             let attention = match outcome {
                 Ok(WaitOutcome::Running) => None,
                 Ok(WaitOutcome::NeedsInput) => Some("waits for input in its Termic tab".to_string()),
-                Err(e) => match self.is_archived(seat, &agent).await {
-                    Ok(true) if seat.reviewer.is_some() => return self.vacate(seat, &agent).await,
-                    Ok(true) => Some(
-                        "was archived in Termic. Its branch is still there. To go on, cancel the plan and draft a new one"
-                            .to_string(),
-                    ),
-                    _ => Some(format!("can't be watched: {e:#}")),
-                },
+                Err(why) => Some(why),
                 Ok(WaitOutcome::Stopped) if watch.attempts >= timing.max_nudges => {
                     // Already reported, or about to be.
                     let told = watch.attention.is_some() || idle >= nudge_after;
@@ -296,11 +297,6 @@ impl Coordinator {
                 Some((w.agent.clone()?, w.watch.clone()))
             })
             .await
-    }
-
-    async fn is_archived(&self, seat: &Seat, agent: &AgentRef) -> Result<bool> {
-        let repo = self.store.read(|s| anyhow::Ok(s.lead(&s.feature(&seat.feature)?.lead)?.repo.clone())).await?;
-        Ok(self.runner.find(&agent.name, &repo).await?.is_none())
     }
 
     /// Empties a seat whose agent is gone, so that a new one is started.
@@ -448,13 +444,11 @@ impl Coordinator {
             ensure!(git::is_clean(&agent.path, &trusted).await?, "{} has uncommitted work", agent.path.display());
         }
         if let Err(e) = self.runner.stop(agent).await {
-            let repo = retired.review_of.as_deref().unwrap_or(&agent.path);
-            // Somebody may have closed it by hand.
-            let gone = !repo.exists() || self.runner.find(&agent.name, repo).await?.is_none();
-            ensure!(gone, e);
+            // Somebody may have archived it by hand.
+            ensure!(self.runner.find(&agent.id).await?.is_none(), e);
         }
         if let Some(repo) = &retired.review_of {
-            git::remove_worktree(repo, &agent.path).await?;
+            git::remove_worktree(repo, &self.review_folder(&agent.name)).await?;
         }
         Ok(())
     }
