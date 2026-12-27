@@ -144,6 +144,9 @@ pub async fn add_review_copy(repo: &Path, place: &Path, commit: &str, base: &str
 /// Removes what [`add_review_copy`] made in `place`, and `place` too. One that is already gone is
 /// fine.
 pub async fn remove_review_copy(repo: &Path, place: &Path) -> Result<()> {
+    // Git lists it by its real path, and can't work that out once the folder is gone.
+    let above = place.parent().and_then(|p| p.canonicalize().ok());
+    let place = &above.zip(place.file_name()).map_or_else(|| place.to_path_buf(), |(above, name)| above.join(name));
     let gone = |result: std::io::Result<()>| match result {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
             Err(e).with_context(|| format!("can't remove {}", place.display()))

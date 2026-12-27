@@ -84,8 +84,9 @@ if (verb === "new") {
     }
     if (isOff(workState(t))) fail(1, "the agent went away while waiting");
   }
-  appendFileSync(join(root, `${t.id}.inbox`), JSON.stringify(text) + "\n");
+  // Before the message is there to see, so that a test that then stops the agent has the last word.
   state(t.id, "working");
+  appendFileSync(join(root, `${t.id}.inbox`), JSON.stringify(text) + "\n");
   say("prompt_delivered");
   while (flags["--wait"] && workState(t) === "working") await sleep(25);
   console.log(JSON.stringify({ task_id: t.id }));

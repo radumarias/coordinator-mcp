@@ -273,3 +273,16 @@ async fn a_branch_is_named_so_that_no_tag_can_be_meant() {
     git(&repo, &["branch", "new", &name]);
     assert!(git::clear_name(&repo, "nope").await.is_err());
 }
+
+#[tokio::test]
+async fn a_reviewer_is_taken_off_the_list_when_a_link_leads_to_its_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = repo(dir.path());
+    let c = git(&repo, &["rev-parse", "HEAD"]);
+    std::fs::create_dir(dir.path().join("real")).unwrap();
+    std::os::unix::fs::symlink(dir.path().join("real"), dir.path().join("link")).unwrap();
+    let place = dir.path().join("link/worktrees/review");
+    git::add_review_copy(&repo, &place, &c, &c).await.unwrap();
+    git::remove_review_copy(&repo, &place).await.unwrap();
+    assert_eq!(git(&repo, &["worktree", "list"]).lines().count(), 1);
+}
