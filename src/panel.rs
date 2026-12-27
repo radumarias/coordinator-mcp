@@ -3,10 +3,8 @@
 
 use serde::Serialize;
 
-use crate::model::{Action, Approval, Feature, FeatureState, Phase, Provider, ReviewSlot, State, Task, Worker};
+use crate::model::{Action, Approval, Feature, FeatureState, Phase, Provider, ReviewSlot, Round, State, Task, Worker};
 
-/// Starts the id of a question, before its number.
-pub const QUESTION: &str = "q";
 pub const APPROVE: &str = "approve";
 pub const REJECT: &str = "reject";
 
@@ -64,13 +62,10 @@ pub struct Agent {
 }
 
 /// What one lead's panel shows. `note` is why the last press did nothing.
-pub fn view(s: &State, lead: &str, board_problem: Option<&str>, note: Option<String>) -> Panel {
+pub fn view(s: &State, lead: &str, board_trouble: Option<String>, note: Option<String>) -> Panel {
     let section = |title: &str, items| Section { title: title.into(), items };
-    let mut needs: Vec<Item> = open_questions(s, lead).map(|a| question(s, a)).collect();
-    if let Some(why) = board_problem {
-        let text = cut(&format!("Board can't be reached, so nothing new starts: {why}"));
-        needs.push(Item { id: "board".into(), text, ..Item::default() });
-    }
+    let mut needs: Vec<Item> = questions(s, lead).map(|a| question(s, a)).collect();
+    needs.extend(board_trouble.map(|text| Item { id: "board".into(), text, ..Item::default() }));
     let mut running = vec![];
     for f in features(s, lead, FeatureState::Running) {
         for t in &f.tasks {
@@ -79,27 +74,29 @@ pub fn view(s: &State, lead: &str, board_problem: Option<&str>, note: Option<Str
         }
     }
     let done = features(s, lead, FeatureState::Done).rev().take(DONE_SHOWN).map(finished).collect();
-    Panel {
-        title: "Coordinator".into(),
-        note: note.map(|n| cut(&n)),
-        sections: vec![section("Needs you", needs), section("Running", running), section("Done", done)],
+    let mut sections = vec![section("Needs you", needs), section("Running", running), section("Done", done)];
+    for item in sections.iter_mut().flat_map(|s| &mut s.items) {
+        cut(&mut item.text);
+        item.detail.as_mut().map(cut);
     }
+    let mut note = note;
+    note.as_mut().map(cut);
+    Panel { title: "Coordinator".into(), note, sections }
 }
 
-/// The lead's questions that still fit the plan.
-pub fn open_questions<'a>(s: &'a State, lead: &'a str) -> impl Iterator<Item = &'a Approval> {
-    s.approvals.iter().filter(move |a| a.lead == lead && s.check(&a.action).is_ok())
+/// The lead's questions.
+pub fn questions<'a>(s: &'a State, lead: &'a str) -> impl Iterator<Item = &'a Approval> {
+    s.open_questions().filter(move |a| a.lead == lead)
 }
 
 fn features<'a>(s: &'a State, lead: &'a str, state: FeatureState) -> impl DoubleEndedIterator<Item = &'a Feature> + 'a {
     s.features.iter().filter(move |f| f.lead == lead && f.state == state)
 }
 
-fn cut(text: &str) -> String {
-    if text.chars().count() <= MAX_TEXT {
-        return text.into();
+fn cut(text: &mut String) {
+    if text.chars().count() > MAX_TEXT {
+        *text = text.chars().take(MAX_TEXT - CUT.chars().count()).chain(CUT.chars()).collect();
     }
-    text.chars().take(MAX_TEXT - CUT.chars().count()).chain(CUT.chars()).collect()
 }
 
 fn question(s: &State, a: &Approval) -> Item {
@@ -112,9 +109,9 @@ fn question(s: &State, a: &Approval) -> Item {
         }
     };
     Item {
-        id: format!("{QUESTION}{}", a.id),
+        id: format!("q{}", a.id),
         version: a.nonce.clone(),
-        text: cut(&a.question),
+        text: a.question.clone(),
         buttons: vec![button(APPROVE, "Approve"), button(REJECT, "Not yet")],
         tasks: task.map(coder).into_iter().collect(),
         ..Item::default()
@@ -129,7 +126,7 @@ fn stuck(f: &Feature, t: &Task) -> Vec<Item> {
         let agent = w.agent.as_ref().map(|a| Agent { task: Some(a.id.clone()), label, ..Agent::default() });
         Some(Item {
             id: format!("{}/{}/{who}", f.id, t.key),
-            text: cut(&format!("The {name} of {} {why}", t.key)),
+            text: format!("The {name} of {} {why}", t.key),
             tasks: agent.into_iter().collect(),
             ..Item::default()
         })
@@ -176,13 +173,13 @@ fn progress(f: &Feature, t: &Task) -> Item {
     if matches!(t.phase, Phase::Reviewing | Phase::Reviewed) {
         tasks.extend(slots(t).map(|slot| reviewer(t, slot)));
     }
-    Item { id: format!("{}/{}", f.id, t.key), text: cut(&text), detail: Some(cut(&detail)), tasks, ..Item::default() }
+    Item { id: format!("{}/{}", f.id, t.key), text, detail: Some(detail), tasks, ..Item::default() }
 }
 
 fn finished(f: &Feature) -> Item {
     let commits: Vec<_> = f.tasks.iter().filter_map(|t| t.merged.as_deref()).map(short).collect();
-    let detail = Some(cut(&format!("Merged as {}", commits.join(", "))));
-    Item { id: f.id.clone(), text: cut(&f.title), detail, ..Item::default() }
+    let detail = Some(format!("Merged as {}", commits.join(", ")));
+    Item { id: f.id.clone(), text: f.title.clone(), detail, ..Item::default() }
 }
 
 fn merged(t: &Task) -> String {
@@ -193,10 +190,9 @@ fn short(commit: &str) -> &str {
     commit.get(..7).unwrap_or(commit)
 }
 
-/// The reviewers of the current round, not in its own order, which the aliases follow.
+/// The reviewers of the current round.
 fn slots(t: &Task) -> impl Iterator<Item = &ReviewSlot> {
-    let find = |p| t.round().and_then(|r| r.reviews.iter().find(|slot| slot.provider == p));
-    Provider::ALL.into_iter().filter_map(find)
+    t.round().into_iter().flat_map(Round::by_provider)
 }
 
 fn coder_label(t: &Task) -> String {

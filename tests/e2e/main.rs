@@ -1065,6 +1065,8 @@ async fn a_yes_counts_only_for_the_text_the_person_read() {
     assert!(now["question"].as_str().unwrap().contains("hasn't seen"), "{now}");
     assert_eq!(w.approve(&read, None).await, 409);
     assert!(!w.main_has("a.rs"));
+    let told = w.agent("coord-lead").await.inbox();
+    assert!(!told.iter().any(|t| t.contains("answered question")), "nothing was answered: {told:?}");
     assert_eq!(w.approve(&now, None).await, 200);
     assert!(w.main_has("a.rs"));
 }
@@ -1198,28 +1200,24 @@ async fn the_panel_is_back_after_termic_was_closed() {
     w.lead(Person::Approves, Protocol::Current).await;
     let chat = w.agent("coord-lead").await;
     chat.panel("nothing yet", |p| p["title"] == "Coordinator").await;
-    let root = w.dir.path().join("termic");
-    std::fs::write(root.join("app-not-running"), "").unwrap();
-    let tries = || std::fs::read(root.join("panel-tries")).unwrap().len();
+    let closed = w.termic_has("app-not-running");
+    let tries = || std::fs::read(w.dir.path().join("termic/panel-tries")).unwrap().len();
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     let before = tries();
-    std::fs::remove_file(root.join("app-not-running")).unwrap();
+    std::fs::remove_file(closed).unwrap();
     eventually("another try", async || (tries() > before).then_some(())).await;
 }
 
 #[tokio::test]
-async fn a_termic_without_panels_or_groups_works_as_before() {
+async fn a_termic_without_panels_works_as_before() {
     let w = World::new().await;
-    let root = w.dir.path().join("termic");
-    std::fs::create_dir_all(&root).unwrap();
-    std::fs::write(root.join("no-panel"), "").unwrap();
-    std::fs::write(root.join("no-groups"), "").unwrap();
+    w.termic_has("no-panel");
     let lead = w.lead(Person::Approves, Protocol::Current).await;
     w.started(&lead, &[("api", &[])]).await;
     let (agent, coder) = w.coder("f1-api").await;
     w.finish(&agent, &coder, "a.rs", "1").await;
     w.agent("f1-api_r1-codex").await;
-    assert_eq!(std::fs::read(root.join("panel-tries")).unwrap().len(), 1, "it asks once");
+    assert_eq!(std::fs::read(w.dir.path().join("termic/panel-tries")).unwrap().len(), 1, "it asks once");
 }
 
 #[tokio::test]
@@ -1231,9 +1229,6 @@ async fn agents_are_grouped_under_their_lead() {
     let (agent, coder) = w.coder("f1-api").await;
     w.finish(&agent, &coder, "a.rs", "1").await;
     for name in ["f1-api", "f1-api_r1-codex"] {
-        eventually(&format!("{name} to be in the group"), async || {
-            (w.agent(name).await.info["group"] == chat.info["id"]).then_some(())
-        })
-        .await;
+        assert_eq!(w.agent(name).await.info["group"], chat.info["id"], "{name}");
     }
 }

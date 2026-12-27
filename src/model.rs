@@ -598,6 +598,11 @@ impl Round {
         self.commit == commit && self.target == target
     }
 
+    /// Its reviewers, not in its own order, which the aliases follow.
+    pub fn by_provider(&self) -> impl Iterator<Item = &ReviewSlot> {
+        Provider::ALL.into_iter().filter_map(|p| self.reviews.iter().find(|slot| slot.provider == p))
+    }
+
     /// The reviewers whose review isn't in.
     pub fn pending(&self) -> impl Iterator<Item = &ReviewSlot> {
         self.reviews.iter().filter(|s| s.review.is_none())
@@ -798,6 +803,11 @@ impl State {
         self.retired.retain(|r| r.agent.name != agent.name);
         let repo = self.lead(lead).ok().map(|l| l.repo.clone());
         self.retired.push(Retired { agent, lead: lead.into(), review_of: repo.filter(|_| reviewer), attempts: 0 });
+    }
+
+    /// The questions that still fit the plan.
+    pub fn open_questions(&self) -> impl Iterator<Item = &Approval> {
+        self.approvals.iter().filter(|a| self.check(&a.action).is_ok())
     }
 
     /// Whether the plan still allows this, as far as the state can tell.

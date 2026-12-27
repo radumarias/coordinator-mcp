@@ -56,7 +56,9 @@ impl Coordinator {
                 return;
             }
         }
-        *self.board_problem.lock().unwrap() = None;
+        if self.board_problem.lock().unwrap().take().is_some() {
+            self.store.touch();
+        }
     }
 
     /// Notes that Board can't be reached. When that lasts, the leads with work under way hear of it.
@@ -72,6 +74,7 @@ impl Coordinator {
             p.leads_know |= lasts;
             lasts
         };
+        self.store.touch();
         if lasts {
             let told = self.store.update(|s| {
                 let running = s.features.iter().filter(|f| f.state == FeatureState::Running);

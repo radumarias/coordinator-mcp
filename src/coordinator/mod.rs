@@ -95,11 +95,6 @@ fn owned<'a>(s: &'a State, lead: &str, feature: &str) -> Result<&'a Feature> {
     s.feature(feature).ok().filter(|f| f.lead == lead).with_context(|| format!("there is no feature {feature}"))
 }
 
-/// The questions that still fit the plan.
-fn open_questions(s: &State) -> impl Iterator<Item = &Approval> {
-    s.approvals.iter().filter(|a| s.check(&a.action).is_ok())
-}
-
 /// Puts a question to the lead. The agent isn't watched until the answer comes.
 fn ask(s: &mut State, seat: &Seat, question: &str) -> Result<()> {
     let worker = seat.find_mut(s).context("your work is with the reviewers. Wait for their findings")?;
@@ -362,7 +357,7 @@ impl Coordinator {
                 owned(s, lead, action.feature())?;
                 s.check(&action)?;
                 let question = plain(&question);
-                s.approvals = open_questions(s).cloned().collect();
+                s.approvals = s.open_questions().cloned().collect();
                 if let Some(a) = s.approvals.iter_mut().find(|a| a.action == action) {
                     if a.question != question {
                         // What the person should know has changed since, so an answer to the old text doesn't count.
@@ -514,7 +509,8 @@ impl Coordinator {
         approved: bool,
     ) -> Result<String> {
         ensure!(nonce.is_some() || !approved, "a yes needs the nonce of the question that was read");
-        let lead = self.store.read(|s| s.approvals.iter().find(|a| a.id == id).map(|a| a.lead.clone())).await;
+        let read = |a: &&Approval| a.id == id && nonce.as_ref().is_none_or(|n| *n == a.nonce);
+        let lead = self.store.read(|s| s.approvals.iter().find(read).map(|a| a.lead.clone())).await;
         let result = self.decide(id, nonce.as_deref(), approved).await;
         if let Some(lead) = lead {
             let news = match &result {
@@ -532,7 +528,7 @@ impl Coordinator {
     }
 
     pub async fn approvals(&self) -> Vec<Approval> {
-        self.store.read(|s| open_questions(s).cloned().collect()).await
+        self.store.read(|s| s.open_questions().cloned().collect()).await
     }
 
     /// Waits for a merge that is running, and lets no other one begin.
@@ -784,16 +780,17 @@ impl Coordinator {
 
     // Status.
 
+    fn board_trouble(&self) -> Option<String> {
+        let problem = self.board_problem.lock().unwrap();
+        problem.as_ref().map(|p| format!("Board can't be reached, so nothing new starts: {}", p.why))
+    }
+
     /// What runs and what waits for the person: for one lead, or for all.
     pub async fn status(&self, lead: Option<&str>) -> Value {
-        let problem = self.board_problem.lock().unwrap().as_ref().map(|p| p.why.clone());
+        let mut needs: Vec<String> = self.board_trouble().into_iter().collect();
         self.store
             .read(|s| {
-                let mut needs: Vec<String> = vec![];
-                if let Some(problem) = problem {
-                    needs.push(format!("Board can't be reached, so nothing new starts: {problem}"));
-                }
-                for a in open_questions(s).filter(|a| lead.is_none_or(|l| l == a.lead)) {
+                for a in s.open_questions().filter(|a| lead.is_none_or(|l| l == a.lead)) {
                     let question = a.question.lines().next().unwrap_or_default();
                     needs.push(format!("Question {0}: {question} Answer in the chat, or run: coord approve {0}", a.id));
                 }
@@ -818,9 +815,8 @@ fn task_status(s: &State, f: &Feature, t: &Task, needs: &mut Vec<String>) -> Val
     if let Some(r) = t.round() {
         v["round"] = json!(r.number);
         v["commit"] = json!(r.commit);
-        // Not in the round's own order, which the aliases follow.
-        for provider in Provider::ALL {
-            let Some(slot) = r.reviews.iter().find(|slot| slot.provider == provider) else { continue };
+        for slot in r.by_provider() {
+            let provider = slot.provider;
             let state = match (&slot.review, &slot.worker.question, &slot.worker.agent) {
                 (Some(_), ..) => "received",
                 (_, Some(_), _) => "asked a question",

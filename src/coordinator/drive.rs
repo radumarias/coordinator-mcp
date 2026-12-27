@@ -20,7 +20,7 @@ use crate::runner::{McpAccess, Place, StartSpec, WaitOutcome};
 /// How long to pause before an idle agent is looked at again, or a failed step is repeated.
 const PAUSE: Duration = Duration::from_secs(5);
 /// How many pauses to take at once where nothing changes until a person does something.
-pub(super) const LONG: u32 = 12;
+const LONG: u32 = 12;
 /// A wait that took this long means the agent was working.
 const WORKED: Duration = Duration::from_secs(3);
 const STOP_ATTEMPTS: u32 = 5;
@@ -134,6 +134,11 @@ impl Coordinator {
 
     pub(super) fn pause(&self) -> Duration {
         PAUSE.min(Duration::from_millis(self.config.timing.nudge_ms))
+    }
+
+    /// How long to wait after this many failures.
+    pub(super) fn back_off(&self, failed: u32) -> Duration {
+        self.pause() * LONG.min(failed)
     }
 
     // Starting.
@@ -471,7 +476,7 @@ impl Coordinator {
                     tracing::warn!("couldn't deliver a message, and will keep trying: {e:#}");
                 }
                 failed += 1;
-                tokio::time::sleep(self.pause() * LONG.min(failed)).await;
+                tokio::time::sleep(self.back_off(failed)).await;
                 continue;
             }
             self.store
@@ -532,7 +537,7 @@ impl Coordinator {
             })
             .await?;
         if again {
-            tokio::time::sleep(self.pause() * LONG.min(attempts)).await;
+            tokio::time::sleep(self.back_off(attempts)).await;
         }
         Ok(())
     }

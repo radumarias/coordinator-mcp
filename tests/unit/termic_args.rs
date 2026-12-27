@@ -39,6 +39,8 @@ fn a_reviewer_gets_the_prepared_worktree_and_the_sandbox() {
     assert!(a.windows(2).any(|w| w == ["--sandbox", "enforce"]));
     assert!(a.windows(2).any(|w| w == ["--agent", "agy"]));
     assert!(!a.iter().any(|x| x == "--yolo" || x == "--worktree"));
+    s.beside = Some("t1".into());
+    assert!(!new_args(&s, Path::new("/data")).iter().any(|x| x == "--no-group"), "listed with the one it belongs to");
 }
 
 #[test]

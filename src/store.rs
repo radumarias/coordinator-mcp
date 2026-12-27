@@ -6,13 +6,14 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, watch};
 
 use crate::model::State;
 
 pub struct Store {
     file: PathBuf,
     state: Mutex<State>,
+    changed: watch::Sender<()>,
     /// Held for as long as the store is open, so two coordinators can't share a folder.
     _lock: File,
 }
@@ -32,7 +33,7 @@ impl Store {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => State::default(),
             Err(e) => return Err(e).with_context(|| format!("can't read {}", file.display())),
         };
-        Ok(Store { file, state: Mutex::new(state), _lock: lock })
+        Ok(Store { file, state: Mutex::new(state), changed: watch::Sender::new(()), _lock: lock })
     }
 
     pub async fn read<T>(&self, f: impl FnOnce(&State) -> T) -> T {
@@ -46,7 +47,18 @@ impl Store {
         let value = f(&mut next)?;
         write_private(&self.file, serde_json::to_string(&next)?.as_bytes()).context("can't save the state")?;
         *state = next;
+        self.changed.send_replace(());
         Ok(value)
+    }
+
+    /// Hears of every change from now on.
+    pub fn changes(&self) -> watch::Receiver<()> {
+        self.changed.subscribe()
+    }
+
+    /// Something that is shown with the state, but not saved in it, changed.
+    pub fn touch(&self) {
+        self.changed.send_replace(());
     }
 }
 

@@ -66,6 +66,8 @@ if (verb === "new") {
     git(process.cwd(), "worktree", "add", "-q", path, branch);
   }
   const task = { id, name, agent: flags["--agent"], path, branch, main: !!flags["--main"], repo: process.cwd(), sandbox: flags["--sandbox"] ?? "off", yolo: !!flags["--yolo"], args: agentArgs, prompt: text };
+  const parent = !flags["--no-group"] && tasks().find((t) => t.id === process.env.TERMIC_TASK_ID);
+  if (parent) task.group = parent.id;
   save(task);
   // A window that reloads loses a prompt that is still being typed.
   state(id, existsSync(join(root, "prompts-get-lost")) ? "done" : "working");
@@ -131,11 +133,6 @@ if (verb === "new") {
   }
   save({ ...t, archived: true });
   console.log(JSON.stringify({ task_id: t.id, name: t.name, project: "p", killed_agents: 1 }));
-} else if (verb === "group") {
-  const t = find(words[0]);
-  if (existsSync(join(root, "no-groups"))) fail(1, "these tasks are in different projects");
-  save({ ...t, group: find(flags["--join"]).id });
-  console.log(JSON.stringify({ task_id: t.id }));
 } else if (verb === "panel") {
   appendFileSync(join(root, "panel-tries"), "x");
   // As an older Termic answers.

@@ -200,6 +200,7 @@ impl World {
     /// Turns something on that the stand-in for Termic can do, until the file is removed.
     pub fn termic_has(&self, what: &str) -> PathBuf {
         let file = self.dir.path().join("termic").join(what);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         std::fs::write(&file, "").unwrap();
         file
     }

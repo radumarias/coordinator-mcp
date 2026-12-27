@@ -30,6 +30,7 @@ const NOT_DELIVERED: i32 = 9;
 /// How long any command but `wait` may take. Making a worktree can run a project's setup.
 const COMMAND_LIMIT: Duration = Duration::from_secs(300);
 
+#[derive(Clone)]
 pub struct TermicRunner {
     command: PathBuf,
     /// A private folder for the files that carry tokens to agents.
@@ -94,11 +95,11 @@ impl TermicRunner {
             .args(args)
             // The person may have quit it on purpose.
             .arg("--no-launch")
-            .envs(self.env.iter().map(|(k, v)| (k, v)))
             // The coordinator may itself run in a Termic tab. Its agents aren't that tab's.
             .env_remove("TERMIC_TASK_ID")
             .env_remove("TERMIC_TASK")
             .env_remove("TERMIC_TAB_ID")
+            .envs(self.env.iter().map(|(k, v)| (k, v)))
             .stdin(stdin)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -176,7 +177,10 @@ fn strings(args: &[&str]) -> Vec<String> {
 /// `termic new` for this agent. The prompt goes in on standard input and the token in a file, so
 /// neither shows in the process list.
 pub fn new_args(spec: &StartSpec, tokens: &Path) -> Vec<String> {
-    let mut args = strings(&["new", &spec.name, "--agent", agent_id(spec.provider), "--json", "--no-group", "-p", "-"]);
+    let mut args = strings(&["new", &spec.name, "--agent", agent_id(spec.provider), "--json", "-p", "-"]);
+    if spec.beside.is_none() {
+        args.push("--no-group".into());
+    }
     match &spec.place {
         Place::NewWorktree { base } => args.extend(strings(&["--worktree", "--base", base])),
         Place::Existing { path } => args.extend(["--from".into(), path.to_string_lossy().into()]),
@@ -253,16 +257,13 @@ impl AgentRunner for TermicRunner {
         if let Place::Existing { .. } = spec.place {
             args.extend(["--project".into(), self.project(&spec.repo).await?]);
         }
-        let answer = self.check(Some(&spec.repo), &args, Some(&plain(&spec.prompt))).await?;
-        let agent = agent_ref(&answer["task"])?;
-        if let Some(beside) = &spec.beside {
-            // Only how Termic lists it, so it works without.
-            let args = strings(&["group", &agent.id, "--join", beside, "--json"]);
-            if let Err(e) = self.check(None, &args, None).await {
-                tracing::debug!("{} isn't listed with its lead: {e:#}", agent.name);
-            }
-        }
-        Ok(agent)
+        // Termic lists a new task with the one it was started from.
+        let from = match &spec.beside {
+            Some(id) => &self.clone().with_env("TERMIC_TASK_ID", id),
+            None => self,
+        };
+        let answer = from.check(Some(&spec.repo), &args, Some(&plain(&spec.prompt))).await?;
+        agent_ref(&answer["task"])
     }
 
     async fn find(&self, agent: &str) -> Result<Option<Found>> {

@@ -156,7 +156,7 @@ fn an_agent_that_is_stuck_needs_the_person_and_one_that_asked_does_not() {
 #[test]
 fn board_being_away_and_a_note_are_told() {
     let s = running(&[("api", &[])]);
-    let p = view(&s, "l1", Some("connection refused"), Some("That didn't work".into()));
+    let p = view(&s, "l1", Some("Board can't be reached: connection refused".into()), Some("That didn't work".into()));
     assert!(section(&p, "Needs you")[0].text.contains("connection refused"));
     assert_eq!(p.note.as_deref(), Some("That didn't work"));
     assert!(view(&s, "l2", None, None).sections.iter().all(|s| s.items.is_empty()), "another lead's panel");
