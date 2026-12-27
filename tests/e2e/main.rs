@@ -86,9 +86,13 @@ async fn nobody_sees_a_review_before_all_three_are_in() {
     let status = lead.call("status", json!({})).await.unwrap();
     let thread = lead.call("read_thread", json!({"feature": f})).await.unwrap();
     let coder_thread = coder.call("read_thread", json!({})).await.unwrap();
-    for (place, text) in
-        [("refusal", refused), ("status", status), ("thread", thread), ("coder", coder_thread), ("Board", w.board_text().await)]
-    {
+    for (place, text) in [
+        ("refusal", refused),
+        ("status", status),
+        ("thread", thread),
+        ("coder", coder_thread),
+        ("Board", w.board_text().await),
+    ] {
         assert!(!text.contains("zebra") && !text.contains("request_changes"), "{place} leaks the review: {text}");
     }
     assert!(lead.call("merge", json!({"feature": f, "task": "api"})).await.is_err());
@@ -155,7 +159,10 @@ async fn nothing_starts_when_the_person_says_no() {
     let w = World::new().await;
     let lead = w.lead(Person::Declines, Protocol::Current).await;
     let plan = lead
-        .json("draft_plan", json!({"title": "T", "request": "R", "tasks": [{"key": "api", "title": "A", "instructions": "I"}]}))
+        .json(
+            "draft_plan",
+            json!({"title": "T", "request": "R", "tasks": [{"key": "api", "title": "A", "instructions": "I"}]}),
+        )
         .await;
     let refused = lead.call("start_plan", json!({"feature": plan["feature"]})).await.unwrap_err();
     assert!(refused.contains("said no"), "{refused}");
@@ -171,7 +178,10 @@ async fn a_chat_that_cannot_ask_leaves_the_approval_to_the_terminal() {
     let w = World::new().await;
     let lead = w.lead(Person::CannotBeAsked, Protocol::Current).await;
     let plan = lead
-        .json("draft_plan", json!({"title": "T", "request": "R", "tasks": [{"key": "api", "title": "A", "instructions": "I"}]}))
+        .json(
+            "draft_plan",
+            json!({"title": "T", "request": "R", "tasks": [{"key": "api", "title": "A", "instructions": "I"}]}),
+        )
         .await;
     let answer = lead.call("start_plan", json!({"feature": plan["feature"]})).await.unwrap();
     assert!(answer.contains("coord approve 1"), "{answer}");
@@ -218,7 +228,8 @@ async fn coders_talk_to_each_other_and_ask_the_lead() {
     api_agent.stops();
     let status = lead.json("status", json!({})).await;
     assert!(status["needs_you"].to_string().contains("Which timeout"), "{status}");
-    eventually("Board to hold the task", async || w.board_text().await.contains("\"state\":\"blocked\"").then_some(())).await;
+    eventually("Board to hold the task", async || w.board_text().await.contains("\"state\":\"blocked\"").then_some(()))
+        .await;
     let early = api.call("report", json!({"status": "done", "summary": "x"})).await.unwrap_err();
     assert!(early.contains("waiting for the lead"), "{early}");
     lead.call("message_agent", json!({"feature": f, "agent": "api", "text": "Thirty seconds."})).await.unwrap();
@@ -332,7 +343,8 @@ async fn it_carries_on_after_a_crash() {
     let (agent, coder) = w.coder("f1-api").await;
     let c = w.finish(&agent, &coder, "a.rs", "1").await;
     w.review("f1-api", 1, "codex", block(&c, "zebra race")).await;
-    eventually("one review", async || lead.call("status", json!({})).await.unwrap().contains("received").then_some(())).await;
+    eventually("one review", async || lead.call("status", json!({})).await.unwrap().contains("received").then_some(()))
+        .await;
     w.kill_daemon();
     w.review("f1-api", 1, "claude", approve(&c, &[])).await;
     w.start_daemon().await;
@@ -340,6 +352,7 @@ async fn it_carries_on_after_a_crash() {
     let lead = w.connect(&w.agent("coord-lead").await, Person::Approves, Protocol::Current).await;
     let reviews = w.reviews(&lead, &f, "api").await;
     assert!(reviews.to_string().contains("zebra race"), "the review from before the crash is still there");
+    w.gone("f1-api-r1").await;
     assert_eq!(w.agents().iter().filter(|a| a.name().starts_with("f1-api")).count(), 1, "no agent was started twice");
 }
 
@@ -367,9 +380,45 @@ async fn every_door_needs_its_own_token() {
     w.started(&lead, &[("api", &[])]).await;
     let (lead_url, lead_token) = w.agent("coord-lead").await.mcp();
     let (agent_url, agent_token) = w.agent("f1-api").await.mcp();
-    for (url, token) in [(&lead_url, "nope"), (&lead_url, &agent_token), (&agent_url, "nope"), (&agent_url, &lead_token)] {
-        assert!(Client::connect(url, token, Person::Approves, Protocol::Current).await.is_err(), "{url} let {token} in");
+    for (url, token) in
+        [(&lead_url, "nope"), (&lead_url, &agent_token), (&agent_url, "nope"), (&agent_url, &lead_token)]
+    {
+        assert!(
+            Client::connect(url, token, Person::Approves, Protocol::Current).await.is_err(),
+            "{url} let {token} in"
+        );
     }
     let state = std::fs::read_to_string(w.home().join("state.json")).unwrap();
     assert!(!state.contains(&lead_token) && !state.contains(&agent_token), "tokens are stored as they are");
+}
+
+#[tokio::test]
+async fn it_starts_a_board_of_its_own_and_stops_it_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let (listen, board) = (support::free_port(), support::free_port());
+    let home = dir.path().join("coord");
+    std::fs::create_dir_all(&home).unwrap();
+    let config = format!("listen = \"127.0.0.1:{listen}\"\n[board]\nurl = \"http://127.0.0.1:{board}/api/board\"\n");
+    std::fs::write(home.join("config.toml"), config).unwrap();
+    // Like the real npx, this runs Board as a grandchild. It takes the copy the tests installed.
+    let bin = dir.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let cli = support::root().join("tests/board/node_modules/@vercel/board/dist/cli.mjs");
+    let npx = format!("#!/bin/sh\nshift 2\nnode '{}' \"$@\" &\nwait\n", cli.display());
+    std::fs::write(bin.join("npx"), npx).unwrap();
+    std::fs::set_permissions(bin.join("npx"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let mut coord = std::process::Command::new(env!("CARGO_BIN_EXE_coord"))
+        .arg("serve")
+        .env("COORD_HOME", &home)
+        .env("XDG_CONFIG_HOME", dir.path().join("xdg"))
+        .env("PATH", format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()))
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let up = async |port: u16| tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_ok();
+    eventually("the coordinator", async || up(listen).await.then_some(())).await;
+    assert!(up(board).await, "it waits for Board before it listens");
+    assert!(std::process::Command::new("kill").arg(coord.id().to_string()).status().unwrap().success());
+    assert!(coord.wait().unwrap().success(), "a plain kill is a normal way to stop it");
+    eventually("Board to stop", async || (!up(board).await).then_some(())).await;
 }

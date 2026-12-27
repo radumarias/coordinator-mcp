@@ -1,0 +1,207 @@
+//! Agents in Termic, through its command line.
+
+use std::ffi::{OsStr, OsString};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
+
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use async_trait::async_trait;
+use serde_json::{Value, json};
+use tokio::io::AsyncWriteExt;
+use tokio::process::Command;
+
+use super::{AgentRunner, McpAccess, Place, StartSpec, WaitOutcome};
+use crate::model::{AgentRef, Provider};
+use crate::store::{create_private_dir, write_private};
+
+/// Termic's documented exit codes.
+const NEEDS_INPUT: i32 = 3;
+const NOT_RUNNING: i32 = 4;
+const TIMED_OUT: i32 = 7;
+
+/// How long any command but `wait` may take. Making a worktree can run a project's setup.
+const COMMAND_LIMIT: Duration = Duration::from_secs(300);
+
+pub struct TermicRunner {
+    command: PathBuf,
+    env: Vec<(OsString, OsString)>,
+}
+
+struct Answer {
+    code: i32,
+    stdout: String,
+    stderr: String,
+}
+
+impl Answer {
+    fn error(&self, verb: &str) -> anyhow::Error {
+        let said = self.stderr.trim();
+        if self.code == NOT_RUNNING {
+            return anyhow!("Termic is not running. Open it and try again ({said})");
+        }
+        anyhow!("termic {verb} failed: {said}")
+    }
+}
+
+impl TermicRunner {
+    pub fn new(command: impl Into<PathBuf>) -> TermicRunner {
+        TermicRunner { command: command.into(), env: vec![] }
+    }
+
+    pub fn with_env(mut self, key: impl AsRef<OsStr>, value: impl AsRef<OsStr>) -> TermicRunner {
+        self.env.push((key.as_ref().into(), value.as_ref().into()));
+        self
+    }
+
+    async fn run(&self, dir: Option<&Path>, args: &[String], stdin: Option<&str>, limit: Duration) -> Result<Answer> {
+        let mut command = Command::new(&self.command);
+        command
+            .args(args)
+            .envs(self.env.iter().map(|(k, v)| (k, v)))
+            // The coordinator may itself run in a Termic tab. Its agents aren't that tab's.
+            .env_remove("TERMIC_TASK_ID")
+            .env_remove("TERMIC_TASK")
+            .env_remove("TERMIC_TAB_ID")
+            .stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        if let Some(dir) = dir {
+            command.current_dir(dir);
+        }
+        let mut child = command
+            .spawn()
+            .with_context(|| format!("can't run {}. Is Termic's command line installed?", self.command.display()))?;
+        if let (Some(text), Some(mut pipe)) = (stdin, child.stdin.take()) {
+            // A command that fails early closes its input. What it says matters more than that.
+            let _ = pipe.write_all(text.as_bytes()).await;
+        }
+        let out = tokio::time::timeout(limit, child.wait_with_output())
+            .await
+            .with_context(|| format!("termic {} didn't answer", args[0]))??;
+        Ok(Answer {
+            code: out.status.code().unwrap_or(-1),
+            stdout: String::from_utf8_lossy(&out.stdout).into(),
+            stderr: String::from_utf8_lossy(&out.stderr).into(),
+        })
+    }
+
+    async fn check(&self, dir: Option<&Path>, args: &[String], stdin: Option<&str>) -> Result<Value> {
+        let a = self.run(dir, args, stdin, COMMAND_LIMIT).await?;
+        if a.code != 0 {
+            return Err(a.error(&args[0]));
+        }
+        serde_json::from_str(&a.stdout).with_context(|| format!("termic {} answered something unexpected", args[0]))
+    }
+}
+
+fn strings(args: &[&str]) -> Vec<String> {
+    args.iter().map(|s| s.to_string()).collect()
+}
+
+/// `termic new` for this agent. The prompt goes in on standard input and the token in a file, so
+/// neither shows in the process list.
+pub fn new_args(spec: &StartSpec) -> Vec<String> {
+    let mut args =
+        strings(&["new", &spec.name, "--agent", spec.provider.termic_agent(), "--json", "--no-group", "-p", "-"]);
+    match &spec.place {
+        Place::NewWorktree { base } => args.extend(strings(&["--worktree", "--base", base])),
+        Place::Existing { path } => args.extend(["--from".into(), path.to_string_lossy().into()]),
+        Place::MainCheckout => args.push("--main".into()),
+    }
+    if spec.sandboxed {
+        args.extend(strings(&["--sandbox", "enforce"]));
+    }
+    if spec.yolo {
+        args.push("--yolo".into());
+    }
+    if let Some(mcp) = &spec.mcp {
+        let file = mcp_file(mcp, &spec.name);
+        match spec.provider {
+            Provider::Codex => {
+                let url = toml::Value::String(mcp.url.clone());
+                let helper = toml::Value::String(format!("cat {}", shell_quote(&file.to_string_lossy())));
+                for setting in [format!("url={url}"), format!("http_headers_helper={helper}")] {
+                    args.extend(["--arg=-c".into(), format!("--arg=mcp_servers.coordinator.{setting}")]);
+                }
+            }
+            _ => args.push(format!("--arg=--mcp-config={}", file.display())),
+        }
+    }
+    args
+}
+
+fn mcp_file(mcp: &McpAccess, name: &str) -> PathBuf {
+    mcp.dir.join(format!("{name}.json"))
+}
+
+fn shell_quote(text: &str) -> String {
+    format!("'{}'", text.replace('\'', r"'\''"))
+}
+
+/// Codex reads only the headers from the file. Claude Code reads the whole server from it.
+fn write_mcp_file(mcp: &McpAccess, spec: &StartSpec) -> Result<()> {
+    let headers = json!({"Authorization": format!("Bearer {}", mcp.token)});
+    let content = match spec.provider {
+        Provider::Codex => headers,
+        _ => json!({"mcpServers": {"coordinator": {"type": "http", "url": mcp.url, "headers": headers}}}),
+    };
+    create_private_dir(&mcp.dir)?;
+    write_private(&mcp_file(mcp, &spec.name), content.to_string().as_bytes())
+}
+
+fn agent_ref(answer: &Value) -> Result<AgentRef> {
+    let task = &answer["task"];
+    let field = |name: &str| {
+        task[name].as_str().map(str::to_string).with_context(|| format!("termic left out the task's {name}"))
+    };
+    Ok(AgentRef { id: field("id")?, name: field("name")?, path: field("path")?.into() })
+}
+
+#[async_trait]
+impl AgentRunner for TermicRunner {
+    async fn start(&self, spec: &StartSpec) -> Result<AgentRef> {
+        if let Some(mcp) = &spec.mcp {
+            write_mcp_file(mcp, spec)?;
+        }
+        agent_ref(&self.check(Some(&spec.repo), &new_args(spec), Some(&spec.prompt)).await?)
+    }
+
+    async fn find(&self, name: &str, repo: &Path) -> Result<Option<AgentRef>> {
+        let a = self.run(Some(repo), &strings(&["status", name, "--json"]), None, COMMAND_LIMIT).await?;
+        match a.code {
+            0 => agent_ref(&serde_json::from_str(&a.stdout)?).map(Some),
+            1 => Ok(None),
+            _ => Err(a.error("status")),
+        }
+    }
+
+    async fn send(&self, agent: &str, text: &str) -> Result<()> {
+        ensure!(!text.trim().is_empty(), "there is nothing to send");
+        let queued = self.check(None, &strings(&["send", agent, "--queue", "--json", "-p", "-"]), Some(text)).await;
+        if queued.is_ok() {
+            return Ok(());
+        }
+        // Nothing runs in the tab any more: bring the conversation back.
+        match self.check(None, &strings(&["send", agent, "--resume", "--json", "-p", "-"]), Some(text)).await {
+            Ok(_) => Ok(()),
+            Err(_) => queued.map(drop),
+        }
+    }
+
+    async fn wait(&self, agent: &str, limit: Duration) -> Result<WaitOutcome> {
+        let args = strings(&["wait", agent, "--json", "--timeout", &format!("{}s", limit.as_secs().max(1))]);
+        let a = self.run(None, &args, None, limit + Duration::from_secs(30)).await?;
+        match a.code {
+            0 => Ok(WaitOutcome::Stopped),
+            NEEDS_INPUT => Ok(WaitOutcome::NeedsInput),
+            TIMED_OUT => Ok(WaitOutcome::Running),
+            _ => bail!(a.error("wait")),
+        }
+    }
+
+    async fn stop(&self, agent: &str) -> Result<()> {
+        self.check(None, &strings(&["archive", agent, "--yes", "--json"]), None).await.map(drop)
+    }
+}

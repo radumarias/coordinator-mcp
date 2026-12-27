@@ -19,7 +19,8 @@ fn approve(commit: &str, fixed: &[&str]) -> ReviewDoc {
     let previous: Vec<_> = fixed.iter().map(|id| json!({"id": id, "status": "fixed"})).collect();
     let ids: Vec<String> = fixed.iter().map(|s| s.to_string()).collect();
     ReviewDoc::parse(
-        &json!({"commit": commit, "verdict": "approve", "summary": "ok", "findings": [], "previous": previous}).to_string(),
+        &json!({"commit": commit, "verdict": "approve", "summary": "ok", "findings": [], "previous": previous})
+            .to_string(),
         commit,
         &ids,
     )
@@ -131,7 +132,7 @@ fn a_finding_closes_only_when_all_three_say_it_is_fixed() {
     assert_eq!(sent.len(), 1, "only the blocking finding goes back by default");
     assert_eq!(t.phase, Phase::Coding);
     t.open_round(C2, &ALL).unwrap();
-    assert_eq!(t.previous_ids(), [id.clone()]);
+    assert_eq!(t.previous_ids(), std::slice::from_ref(&id));
     t.submit_review(Provider::Claude, approve(C2, &[&id])).unwrap();
     t.submit_review(Provider::Codex, approve(C2, &[&id])).unwrap();
     let still_open = ReviewDoc::parse(

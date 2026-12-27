@@ -5,7 +5,7 @@ use std::process::{Child, Command, Output, Stdio};
 use std::sync::{Arc, Mutex};
 
 use rmcp::model::{
-    CallToolRequestParams, ClientCapabilities, ClientInfo, ElicitRequestParams, ElicitResult, ElicitationAction,
+    CallToolRequestParams, ClientCapabilities, ClientConfig, ElicitRequestParams, ElicitResult, ElicitationAction,
     Implementation, ProtocolVersion,
 };
 use rmcp::service::{RequestContext, RoleClient, RunningService};
@@ -40,12 +40,12 @@ pub struct Chat {
 }
 
 impl ClientHandler for Chat {
-    fn get_info(&self) -> ClientInfo {
+    fn get_info(&self) -> ClientConfig {
         let caps = match *self.person.lock().unwrap() {
             Person::CannotBeAsked => ClientCapabilities::default(),
             _ => ClientCapabilities::builder().enable_elicitation().build(),
         };
-        ClientInfo::new(caps, Implementation::new("test-chat", "1"))
+        ClientConfig::new(caps, Implementation::new("test-chat", "1"))
     }
 
     async fn create_elicitation(
@@ -57,7 +57,9 @@ impl ClientHandler for Chat {
             self.asked.lock().unwrap().push(message);
         }
         Ok(match *self.person.lock().unwrap() {
-            Person::Approves => ElicitResult::new(ElicitationAction::Accept).with_content(json!({"decision": "approve"})),
+            Person::Approves => {
+                ElicitResult::new(ElicitationAction::Accept).with_content(json!({"decision": "approve"}))
+            }
             _ => ElicitResult::new(ElicitationAction::Decline),
         })
     }
@@ -75,7 +77,9 @@ impl Client {
             StreamableHttpClientTransportConfig::with_uri(url).auth_header(token),
         );
         let lifecycle = match protocol {
-            Protocol::Current => ClientLifecycleMode::Discover { preferred_versions: vec![ProtocolVersion::V_2026_07_28] },
+            Protocol::Current => {
+                ClientLifecycleMode::Discover { preferred_versions: vec![ProtocolVersion::V_2026_07_28] }
+            }
             Protocol::Legacy => ClientLifecycleMode::Initialize,
         };
         let service = chat.clone().serve_with_lifecycle(transport, lifecycle).await?;
@@ -202,8 +206,10 @@ impl World {
 
     /// Waits for the agent whose name starts with `prefix`.
     pub async fn agent(&self, prefix: &str) -> Agent {
-        eventually(&format!("agent {prefix}"), async || self.agents().into_iter().find(|a| a.name().starts_with(prefix)))
-            .await
+        eventually(&format!("agent {prefix}"), async || {
+            self.agents().into_iter().find(|a| a.name().starts_with(prefix))
+        })
+        .await
     }
 
     pub async fn gone(&self, prefix: &str) {
@@ -240,9 +246,12 @@ impl World {
     pub async fn started(&self, lead: &Client, tasks: &[(&str, &[&str])]) -> String {
         let tasks: Vec<_> = tasks
             .iter()
-            .map(|(k, needs)| json!({"key": k, "title": format!("Build {k}"), "instructions": "Do it.", "needs": needs}))
+            .map(
+                |(k, needs)| json!({"key": k, "title": format!("Build {k}"), "instructions": "Do it.", "needs": needs}),
+            )
             .collect();
-        let plan = lead.json("draft_plan", json!({"title": "Retry uploads", "request": "Add retry", "tasks": tasks})).await;
+        let plan =
+            lead.json("draft_plan", json!({"title": "Retry uploads", "request": "Add retry", "tasks": tasks})).await;
         let id = plan["feature"].as_str().unwrap().to_string();
         lead.call("start_plan", json!({"feature": id})).await.unwrap();
         id

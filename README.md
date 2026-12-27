@@ -1,1 +1,110 @@
 # coordinator-mcp
+
+A local program that lets one Claude chat lead other coding agents, with reviews it can't skip.
+
+You describe a feature to a **lead** agent.
+It drafts a plan, and you approve it.
+**Coders** write the code, each in its own git worktree.
+Every commit is then checked by **three reviewers** from different providers: Claude, Codex and Antigravity.
+Nobody sees a review until all three are in, so no reviewer is swayed by another.
+What they find goes back to the coder, and the next commit gets three new reviews.
+Nothing is merged until you approve it.
+
+The rules are in the program, not in the prompts.
+It refuses to merge when:
+
+- a review is missing
+- the code changed since the reviews, or has uncommitted changes
+- a blocking finding is open, unless you accepted it yourself
+
+Agents run in [Termic](https://github.com/simion/termic), where you can watch and type to each one.
+Tasks and discussions are on a local [Vercel Board](https://github.com/vercel/board).
+
+## What you need
+
+- A Mac. The reviewers are kept apart by Termic's sandbox, which exists only on macOS. See [Other systems](#other-systems).
+- Termic, open, with its `termic` command installed, and your repository added as a project
+- Claude Code (2.1.323 or newer), Codex and Antigravity, installed and signed in
+- Rust 1.91 or newer, Node.js 22 or newer, and git
+
+## Start
+
+```sh
+cargo install --git https://github.com/radumarias/coordinator-mcp
+coord serve
+```
+
+Leave that running. The first start downloads Board. Then, in another terminal:
+
+```sh
+cd your-repository
+coord lead
+```
+
+A new Termic tab opens with the lead. Tell it what you want built.
+Finished work is merged into the branch that is checked out, or the one you name with `--target`.
+Nothing is pushed.
+
+| Command | What it does |
+| --- | --- |
+| `coord serve` | Runs the coordinator, and Board if it isn't running |
+| `coord lead [--repo PATH] [--target BRANCH]` | Opens a lead for a repository, or tells you where it is |
+| `coord status` | Shows what runs and what waits for you |
+| `coord approve N`, `coord reject N` | Answers a question outside the chat |
+
+The program asks for your approval in the lead's chat, as a form that the lead can't fill in.
+If the chat can't show it, use `coord approve`.
+
+To read the discussions yourself, open <http://127.0.0.1:4100> while `coord serve` runs.
+
+## Settings
+
+Everything is in `~/.coord`, or in `$COORD_HOME`. `config.toml` there is optional. These are the defaults:
+
+```toml
+listen = "127.0.0.1:4110"
+reviewer_isolation = "required"  # or "best-effort"
+
+[board]
+url = "http://127.0.0.1:4100/api/board"
+start = true                     # start Board when nothing answers there
+
+[termic]
+# command = "/path/to/termic"    # otherwise $TERMIC_CLI, then termic on the path
+
+[timing]
+tick_ms = 2000                   # how often it looks for work to start
+wait_secs = 600                  # how long one wait for an agent lasts
+nudge_ms = 60000                 # how long an agent may be idle before a reminder
+max_nudges = 3                   # reminders before the lead is told
+```
+
+## What it does and doesn't protect against
+
+It protects against mistakes: a skipped review, a late change, a lead that is too eager.
+It isn't a wall against a hostile agent on your own account.
+
+- The lead and the coders run as you, outside a sandbox. One that set out to could read `~/.coord`, including sealed reviews and the tokens there, or run git itself. Protect your main branch on GitHub if that matters.
+- Coders run without asking for permission at each step.
+- A sandboxed reviewer can't read the other reviewers' folders or `~/.coord`. It can still write to the repository's shared `.git`, so the coordinator's own git commands ignore hooks and monitors set there. A Claude reviewer may be able to read Claude Code's own history in `~/.claude`.
+- What the coordinator knows is in `~/.coord/state.json`. Board shows it and decides which task may start, but changing a task on Board by hand changes nothing else.
+
+## Other systems
+
+On Linux there is no sandbox to keep reviewers apart.
+Set `reviewer_isolation = "best-effort"` to go on without one: reviewers are then only asked not to look.
+
+## Not in this version
+
+Brainstorming with several models, notes that carry over between features, a history of why code was written, teams, and Antigravity as a coder.
+
+## Development
+
+```sh
+npm ci --prefix tests/board   # the real Board, for the tests
+cargo test
+```
+
+The tests use a real Board and real git repositories. `tests/support/fake-termic.mjs` stands in for Termic, and the tests play the agents.
+
+Another way to run agents needs one new implementation of `AgentRunner` in `src/runner`.

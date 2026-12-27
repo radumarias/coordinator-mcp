@@ -7,7 +7,8 @@ const C1: &str = "1111111111111111111111111111111111111111";
 const BASE: &str = "2222222222222222222222222222222222222222";
 
 fn feature() -> Feature {
-    Feature::from_draft("f1".into(), "ab12cd".into(), "l1".into(), draft(vec![task("api", &[]), task("ui", &[])])).unwrap()
+    Feature::from_draft("f1".into(), "ab12cd".into(), "l1".into(), draft(vec![task("api", &[]), task("ui", &[])]))
+        .unwrap()
 }
 
 #[test]

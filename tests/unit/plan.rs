@@ -27,11 +27,9 @@ fn a_plan_gets_three_providers_by_default() {
 
 #[test]
 fn fewer_than_three_different_reviewers_is_refused() {
-    for reviewers in [
-        vec![],
-        vec![Provider::Claude, Provider::Codex],
-        vec![Provider::Claude, Provider::Codex, Provider::Codex],
-    ] {
+    for reviewers in
+        [vec![], vec![Provider::Claude, Provider::Codex], vec![Provider::Claude, Provider::Codex, Provider::Codex]]
+    {
         let mut d = draft(vec![task("api", &[])]);
         d.reviewers = Some(reviewers);
         let err = build(d).unwrap_err().to_string();

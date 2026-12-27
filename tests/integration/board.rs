@@ -20,7 +20,10 @@ async fn board_keeps_the_order_and_who_may_take_what() {
     let needs = [code.clone()];
     let review = b.create_task(&task("k2", "review", "f1/api-codex", &needs)).await.unwrap();
 
-    assert!(matches!(b.claim(&review, "f1/api-codex").await, Err(BoardError::Refused { .. })), "claimed before its need");
+    assert!(
+        matches!(b.claim(&review, "f1/api-codex").await, Err(BoardError::Refused { .. })),
+        "claimed before its need"
+    );
     assert!(matches!(b.claim(&code, "f1/api-codex").await, Err(BoardError::Refused { .. })), "taken by another agent");
     let claim = b.claim(&code, "f1/api").await.unwrap();
     b.renew(&code, "f1/api", &claim).await.unwrap();

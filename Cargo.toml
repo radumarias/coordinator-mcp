@@ -2,7 +2,7 @@
 name = "coordinator-mcp"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.90"
+rust-version = "1.91"
 description = "A local coordinator for coding agents: plans, hidden three-provider reviews and a merge gate, over MCP"
 license = "Apache-2.0"
 repository = "https://github.com/radumarias/coordinator-mcp"
@@ -21,6 +21,7 @@ async-trait = "0.1"
 axum = "0.8"
 clap = { version = "4", features = ["derive", "env"] }
 rand = "0.9"
+libc = "0.2"
 reqwest = { version = "0.13", default-features = false, features = ["json", "query"] }
 rmcp = { version = "3.17", features = ["server", "macros", "schemars", "elicitation", "transport-streamable-http-server"] }
 schemars = "1"

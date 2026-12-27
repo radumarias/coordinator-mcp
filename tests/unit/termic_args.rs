@@ -44,7 +44,11 @@ fn a_reviewer_gets_the_prepared_worktree_and_the_sandbox() {
 fn prompts_and_tokens_stay_out_of_the_process_list() {
     for provider in [Provider::Claude, Provider::Codex] {
         let mut s = spec(provider, Place::NewWorktree { base: "main".into() });
-        s.mcp = Some(McpAccess { url: "http://127.0.0.1:4110/agent".into(), token: "t0ken".into(), dir: "/data/o'brien".into() });
+        s.mcp = Some(McpAccess {
+            url: "http://127.0.0.1:4110/agent".into(),
+            token: "t0ken".into(),
+            dir: "/data/o'brien".into(),
+        });
         let a = new_args(&s).join(" ");
         assert!(!a.contains("t0ken"), "{a}");
         assert!(!a.contains("secret prompt"), "{a}");

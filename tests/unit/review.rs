@@ -14,11 +14,9 @@ fn finding(severity: &str) -> Value {
 
 #[test]
 fn an_approval_with_minor_findings_is_valid() {
-    let r = parse(
-        json!({"commit": COMMIT, "verdict": "approve", "summary": "Fine", "findings": [finding("minor")]}),
-        &[],
-    )
-    .unwrap();
+    let r =
+        parse(json!({"commit": COMMIT, "verdict": "approve", "summary": "Fine", "findings": [finding("minor")]}), &[])
+            .unwrap();
     assert_eq!(r.verdict, Verdict::Approve);
     assert_eq!(r.findings[0].severity, Severity::Minor);
 }
@@ -35,7 +33,8 @@ fn a_review_of_another_commit_is_refused() {
 fn the_verdict_must_match_the_findings() {
     let approve = json!({"commit": COMMIT, "verdict": "approve", "summary": "x", "findings": [finding("blocking")]});
     assert!(parse(approve, &[]).unwrap_err().to_string().contains("blocking"));
-    let changes = json!({"commit": COMMIT, "verdict": "request_changes", "summary": "x", "findings": [finding("minor")]});
+    let changes =
+        json!({"commit": COMMIT, "verdict": "request_changes", "summary": "x", "findings": [finding("minor")]});
     assert!(parse(changes, &[]).unwrap_err().to_string().contains("blocking"));
 }
 

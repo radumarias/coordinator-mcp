@@ -5,7 +5,13 @@ use coordinator_mcp::store::Store;
 async fn state_survives_a_restart_and_only_the_owner_reads_it() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path()).unwrap();
-    store.update(|s: &mut State| { s.next_approval = 7; Ok(()) }).await.unwrap();
+    store
+        .update(|s: &mut State| {
+            s.next_approval = 7;
+            Ok(())
+        })
+        .await
+        .unwrap();
     drop(store);
     let store = Store::open(dir.path()).unwrap();
     assert_eq!(store.read(|s| s.next_approval).await, 7);
@@ -21,7 +27,12 @@ async fn state_survives_a_restart_and_only_the_owner_reads_it() {
 async fn a_refused_change_leaves_nothing_behind() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path()).unwrap();
-    let r: anyhow::Result<()> = store.update(|s| { s.next_approval = 9; anyhow::bail!("no") }).await;
+    let r: anyhow::Result<()> = store
+        .update(|s| {
+            s.next_approval = 9;
+            anyhow::bail!("no")
+        })
+        .await;
     assert!(r.is_err());
     assert_eq!(store.read(|s| s.next_approval).await, 0);
 }

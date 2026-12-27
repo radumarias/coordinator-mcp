@@ -70,7 +70,9 @@ impl Board {
             .unwrap();
         let board = Board { child, url: format!("http://127.0.0.1:{port}/api/board"), config_home };
         let start = Instant::now();
-        while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
+        // It answers a moment before it has saved the token that lets us in.
+        let saved = board.config_home.join("board/local");
+        while !std::fs::read_dir(&saved).is_ok_and(|mut d| d.next().is_some()) {
             assert!(start.elapsed() < Duration::from_secs(30), "Board did not start");
             std::thread::sleep(Duration::from_millis(50));
         }
