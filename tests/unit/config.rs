@@ -1,4 +1,4 @@
-use coordinator_mcp::config::{Config, Isolation};
+use coordinator_mcp::config::{Config, Isolation, command};
 
 #[test]
 fn defaults_are_local_and_strict() {
@@ -21,4 +21,15 @@ fn only_loopback_addresses_are_accepted() {
 #[test]
 fn a_mistyped_key_is_an_error() {
     assert!(Config::parse("reviewer_isolaton = \"best-effort\"").is_err());
+}
+
+#[test]
+fn a_command_for_the_person_names_an_unusual_data_folder() {
+    let usual = std::env::home_dir().unwrap().join(".coord");
+    assert_eq!(command(&usual, "approve 3"), "coord approve 3");
+    assert_eq!(
+        command("/Users/u/.coord-panel".as_ref(), "approve 3"),
+        "COORD_HOME='/Users/u/.coord-panel' coord approve 3"
+    );
+    assert_eq!(command("/Users/u/it's".as_ref(), "serve"), r"COORD_HOME='/Users/u/it'\''s' coord serve");
 }

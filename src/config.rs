@@ -107,6 +107,15 @@ impl Config {
     }
 }
 
+/// A `coord` command for the person to run, which reaches the coordinator with this data folder
+/// from any terminal.
+pub fn command(home: &Path, args: &str) -> String {
+    if std::env::home_dir().is_some_and(|dir| dir.join(".coord") == home) {
+        return format!("coord {args}");
+    }
+    format!("COORD_HOME='{}' coord {args}", home.display().to_string().replace('\'', r"'\''"))
+}
+
 /// The data folder: `$COORD_HOME`, or `~/.coord`.
 pub fn home() -> Result<PathBuf> {
     if let Some(dir) = std::env::var_os("COORD_HOME") {

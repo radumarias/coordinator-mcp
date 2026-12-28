@@ -225,9 +225,9 @@ impl LeadTools {
                 self.0.decide(approval.id, Some(&approval.nonce), false).await.and_then(|no| Err(anyhow::anyhow!(no)))
             }
             Decision::None => Ok(format!(
-                "This waits for the person, who hasn't answered here. Ask them to run this in a terminal:\n\n\
-                 coord approve {}\n\nYou can't run it for them. A message arrives here once they have decided.",
-                approval.id
+                "This waits for the person, who hasn't answered here. Ask them to press Approve in the Coordinator \
+                 tab, if Termic shows one, or to run this in a terminal:\n\n{}\n\nYou can't run it for them. A message arrives here once they have decided.",
+                self.0.command(&format!("approve {}", approval.id))
             )),
         };
         Ok(answer(result).into())

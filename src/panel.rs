@@ -13,6 +13,8 @@ const TITLE: &str = "Coordinator";
 const MAX_TEXT: usize = 4000;
 const CUT: &str = "…\n\nThe rest is in the lead's chat";
 const DONE_SHOWN: usize = 10;
+const HOW_TO_BEGIN: &str = "Nothing is planned yet. Ask the lead for a change. It drafts a plan, and the plan waits \
+                            here for your approval.\n\nWhat the lead does itself, such as a review, is only in its chat.";
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct Panel {
@@ -85,7 +87,8 @@ pub fn view(s: &State, lead: &str, board_trouble: Option<String>, note: Option<S
         cut(&mut item.text);
         item.detail.as_mut().map(cut);
     }
-    let mut note = note;
+    let idle = sections.iter().all(|s| s.items.is_empty());
+    let mut note = note.or_else(|| idle.then(|| HOW_TO_BEGIN.into()));
     note.as_mut().map(cut);
     Panel { title: TITLE.into(), note, sections }
 }

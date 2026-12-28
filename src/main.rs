@@ -247,8 +247,15 @@ fn print_status(status: &Value) {
     }
 }
 
+/// With the folder, because a coordinator may well be running on another one.
+fn not_running(home: &Path) -> String {
+    let start = config::command(home, "serve");
+    format!("no coordinator is running with its data in {}. Start it with: {start}", home.display())
+}
+
 /// The running coordinator, as this command reaches it.
 struct Api {
+    home: PathBuf,
     base: String,
     token: String,
     http: reqwest::Client,
@@ -256,18 +263,13 @@ struct Api {
 
 impl Api {
     fn new(home: &Path, config: &Config) -> Result<Api> {
-        let token = std::fs::read_to_string(home.join(ADMIN_TOKEN_FILE))
-            .context("the coordinator isn't running. Start it with: coord serve")?;
+        let token = std::fs::read_to_string(home.join(ADMIN_TOKEN_FILE)).with_context(|| not_running(home))?;
         let http = reqwest::Client::builder().no_proxy().build()?;
-        Ok(Api { base: format!("{}/admin", config.url()), token, http })
+        Ok(Api { home: home.into(), base: format!("{}/admin", config.url()), token, http })
     }
 
     async fn send(&self, request: reqwest::RequestBuilder) -> Result<String> {
-        let answer = request
-            .bearer_auth(&self.token)
-            .send()
-            .await
-            .context("the coordinator isn't running. Start it with: coord serve")?;
+        let answer = request.bearer_auth(&self.token).send().await.with_context(|| not_running(&self.home))?;
         let status = answer.status();
         let text = answer.text().await?;
         ensure!(status.is_success(), if text.is_empty() { format!("the coordinator answered {status}") } else { text });

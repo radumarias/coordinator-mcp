@@ -48,12 +48,17 @@ fn in_review(s: &mut State) {
 }
 
 #[test]
-fn before_any_plan_it_is_empty() {
+fn while_nothing_is_planned_it_says_how_to_begin() {
     let mut s = running(&[("api", &[])]);
+    assert_eq!(show(&s).note, None, "there is something to see");
     s.features.clear();
     let p = show(&s);
     assert_eq!(p.title, "Coordinator");
     assert!(p.sections.iter().all(|s| s.items.is_empty()));
+    assert!(p.note.unwrap().contains("Ask the lead"));
+    let p = view(&s, "l1", Some("Board can't be reached".into()), None);
+    assert_eq!(p.note, None, "what is wrong comes first");
+    assert_eq!(view(&s, "l1", None, Some("That didn't work".into())).note.unwrap(), "That didn't work");
 }
 
 #[test]

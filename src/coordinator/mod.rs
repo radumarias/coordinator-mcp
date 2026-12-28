@@ -20,7 +20,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::Notify;
 
 use crate::board::{Board, Message};
-use crate::config::{Config, Isolation};
+use crate::config::{self, Config, Isolation};
 use crate::git::{self, MergeError};
 use crate::model::{
     Action, Approval, Feature, FeatureState, FindingStatus, LEAD, Lead, Phase, PlanDraft, Provider, Recipient, Round,
@@ -785,6 +785,11 @@ impl Coordinator {
         problem.as_ref().map(|p| format!("Board can't be reached, so nothing new starts: {}", p.why))
     }
 
+    /// A `coord` command for the person to run.
+    pub fn command(&self, args: &str) -> String {
+        config::command(&self.home, args)
+    }
+
     /// What runs and what waits for the person: for one lead, or for all.
     pub async fn status(&self, lead: Option<&str>) -> Value {
         let mut needs: Vec<String> = self.board_trouble().into_iter().collect();
@@ -792,7 +797,8 @@ impl Coordinator {
             .read(|s| {
                 for a in s.open_questions().filter(|a| lead.is_none_or(|l| l == a.lead)) {
                     let question = a.question.lines().next().unwrap_or_default();
-                    needs.push(format!("Question {0}: {question} Answer in the chat, or run: coord approve {0}", a.id));
+                    let approve = self.command(&format!("approve {}", a.id));
+                    needs.push(format!("Question {}: {question} Answer in the chat, or run: {approve}", a.id));
                 }
                 let mut features = vec![];
                 for f in s.features.iter().filter(|f| lead.is_none_or(|l| l == f.lead)) {
