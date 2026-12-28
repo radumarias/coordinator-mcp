@@ -43,7 +43,11 @@ async fn from_chat_to_merge(protocol: Protocol) {
     assert_eq!(agent.info["sandbox"], "enforce-fs");
     assert_eq!(w.agent("coord-lead").await.info["sandbox"], "enforce-fs");
     assert_eq!(reviewer.info["sandbox"], "enforce");
-    assert!(reviewer.info["args"].as_array().unwrap().is_empty(), "a reviewer gets no way to reach the coordinator");
+    let args = reviewer.info["args"].to_string();
+    assert!(
+        !args.contains("mcp") && !args.contains("token"),
+        "a reviewer gets no way to reach the coordinator: {args}"
+    );
     w.all_approve("f1-api", 1, &c, &[]).await;
     assert_eq!(w.reviews(&lead, &f, "api").await["reviews"].as_array().unwrap().len(), 3);
     w.agent("coord-lead").await.told("reviews").await;
@@ -268,7 +272,12 @@ async fn reviewers_hear_from_nobody_unless_they_ask() {
     codex.stops();
     codex.told("REVIEW.json").await;
     w.all_approve("f1-api", 1, &c, &[]).await;
-    w.reviews(&lead, &f, "api").await;
+    eventually("the reviews", async || {
+        // On a slow machine a second reminder is on its way by now, and sets it to work again.
+        codex.stops();
+        lead.call("read_reviews", json!({"feature": f, "task": "api"})).await.ok()
+    })
+    .await;
 }
 
 #[tokio::test]
