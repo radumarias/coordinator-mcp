@@ -100,14 +100,16 @@ async fn a_reviewer_gets_a_repository_of_its_own() {
     let (repo, c) = two_branches(dir.path());
     let base = git(&repo, &["merge-base", "main", &c]);
     let place = dir.path().join("review");
-    let at = git::add_review_copy(&repo, &place, &c, &base).await.unwrap();
-    assert_eq!(at, place.join("review"), "in a folder of its own, that a sandboxed reviewer can't make again");
+    let folder = git::add_review_copy(&repo, &place, &c, &base).await.unwrap();
+    assert_eq!(folder, place.join("review"), "in a folder of its own, that a sandboxed reviewer can't make again");
+    assert!(!folder.join(".git").exists(), "or each agent asks whether to trust it");
+    let at = folder.join("repo");
     assert_eq!(git(&at, &["rev-parse", "HEAD"]), c);
     assert_eq!(git(&at, &["diff", "--name-only", &base, &c]), "a.txt");
     assert_eq!(git(&at, &["status", "--porcelain"]), "");
     assert!(at.join(".git").is_dir(), "it doesn't point into the repository");
     let listed = git(&repo, &["worktree", "list", "--porcelain"]);
-    assert!(listed.contains(at.canonicalize().unwrap().to_str().unwrap()), "Termic opens only listed worktrees");
+    assert!(listed.contains(folder.canonicalize().unwrap().to_str().unwrap()), "Termic opens only listed worktrees");
 
     // Nothing it does there reaches the repository.
     git(&at, &["config", "core.hooksPath", "/evil"]);
@@ -116,8 +118,6 @@ async fn a_reviewer_gets_a_repository_of_its_own() {
     assert!(!dir.path().join("repo/.git/worktrees/review/logs/HEAD.lock").exists());
     git(&repo, &["fsck", "--strict"]);
 
-    git(&repo, &["worktree", "prune", "--expire", "now"]);
-    std::fs::rename(at.join(".git"), at.join("moved")).unwrap();
     git(&repo, &["worktree", "prune", "--expire", "now"]);
     assert_eq!(git(&repo, &["worktree", "list"]).lines().count(), 2, "Termic prunes while others are being made");
 
@@ -147,7 +147,7 @@ async fn a_long_branch_comes_with_all_its_commits() {
         git(&repo, &["commit", "-q", "--allow-empty", "-m", &n.to_string()]);
     }
     let c = commit(&repo, "c.txt", "3");
-    let at = git::add_review_copy(&repo, &dir.path().join("review"), &c, &base).await.unwrap();
+    let at = git::add_review_copy(&repo, &dir.path().join("review"), &c, &base).await.unwrap().join("repo");
     assert_eq!(git(&at, &["diff", "--name-only", &base, &c]), "c.txt");
 }
 
@@ -229,7 +229,7 @@ async fn a_reviewer_gets_everything_from_a_partial_clone() {
     git(&partial, &["config", "user.email", "test@example.com"]);
     git(&partial, &["config", "commit.gpgsign", "false"]);
     let c = commit(&partial, "a.txt", "1");
-    let at = git::add_review_copy(&partial, &dir.path().join("review"), &c, &base).await.unwrap();
+    let at = git::add_review_copy(&partial, &dir.path().join("review"), &c, &base).await.unwrap().join("repo");
     assert_eq!(git(&at, &["show", "HEAD~2:README.md"]), "hello", "older files come too");
 }
 

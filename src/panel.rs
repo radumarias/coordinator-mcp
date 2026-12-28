@@ -4,6 +4,7 @@
 use serde::Serialize;
 
 use crate::model::{Action, Approval, Feature, FeatureState, Phase, Provider, ReviewSlot, Round, State, Task, Worker};
+use crate::prompts;
 
 pub const APPROVE: &str = "approve";
 pub const REJECT: &str = "reject";
@@ -167,7 +168,8 @@ fn progress(f: &Feature, t: &Task) -> Item {
         Phase::Coding => format!("The coder makes the changes for round {round}"),
         Phase::Reviewing => {
             let missing = t.round().map_or(0, |r| r.missing());
-            format!("In review, round {round}: {} of 3 in", 3 - missing)
+            let all = f.reviewers.len();
+            format!("In review, round {round}: {} of {all} in", all - missing)
         }
         Phase::Reviewed => {
             let found = match t.open_blockers().len() {
@@ -175,7 +177,9 @@ fn progress(f: &Feature, t: &Task) -> Item {
                 1 => "1 blocking finding".into(),
                 n => format!("{n} blocking findings"),
             };
-            format!("All three reviews are in: {found}. The lead decides what is next")
+            let reviews = t.unsealed_reviews().unwrap_or_default();
+            let reviews: String = reviews.iter().map(|r| format!("\n\n{}", prompts::board_review(r))).collect();
+            format!("All reviews are in: {found}. The lead decides what is next.{reviews}")
         }
         Phase::Merged => merged(t),
         Phase::Cancelled => "Cancelled".into(),

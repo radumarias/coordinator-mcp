@@ -46,7 +46,7 @@ struct PostArgs {
 #[tool_router]
 impl AgentTools {
     #[tool(
-        description = "Say that your task is done, which sends your commit to three reviewers, or that you are stuck."
+        description = "Say that your task is done, which sends your commit to the reviewers, or that you are stuck."
     )]
     async fn report(&self, Parameters(a): Parameters<ReportArgs>, who: CoderId) -> Called {
         Ok(answer(match a.status {

@@ -33,7 +33,7 @@ const summary = (t) => ({ id: t.id, name: t.name, project: "p", agent: t.agent, 
 const [verb, ...rest] = process.argv.slice(2);
 const flags = {}, words = [], agentArgs = [];
 if (!rest.includes("--no-launch")) fail(9, "this would open Termic again after the person quit it");
-const boolean = new Set(["--no-launch", "--worktree", "--main", "--yolo", "--json", "--no-group", "--queue", "--yes", "--resume", "--wait"]);
+const boolean = new Set(["--no-launch", "--worktree", "--main", "--yolo", "--json", "--no-group", "--queue", "--yes", "--resume", "--wait", "--help"]);
 for (let i = 0; i < rest.length; i++) {
   const a = rest[i];
   if (a.startsWith("--arg=")) agentArgs.push(a.slice(6));
@@ -70,7 +70,8 @@ if (verb === "new") {
   if (parent) task.group = parent.id;
   // A window that reloads loses a prompt that is still being typed. The state comes before the task
   // is there to see, so that a test that then stops the agent has the last word.
-  state(id, existsSync(join(root, "prompts-get-lost")) ? "done" : "working");
+  const starts = [["asks-at-start", "needs_input"], ["programs-are-missing", "exited"], ["prompts-get-lost", "done"]];
+  state(id, starts.find(([file]) => existsSync(join(root, file)))?.[1] ?? "working");
   save(task);
   console.log(JSON.stringify({ task: summary(task) }));
 } else if (verb === "send") {
@@ -109,6 +110,10 @@ if (verb === "new") {
   }
 } else if (verb === "project") {
   console.log(JSON.stringify({ projects: [{ id: "p1", name: "p", root_path: readFileSync(join(root, "project"), "utf8") }] }));
+} else if (verb === "agents") {
+  const missing = existsSync(join(root, "missing-agents")) ? readFileSync(join(root, "missing-agents"), "utf8").split(" ") : [];
+  const agents = ["claude", "codex", "agy"].map((id) => ({ id, kind: "agent", enabled: !missing.includes(id), installed: true, usable: !missing.includes(id) }));
+  console.log(JSON.stringify({ agents }));
 } else if (verb === "status") {
   const t = find(words[0]);
   const docker = existsSync(join(root, "docker-by-default")) && t.branch === "HEAD";
@@ -136,9 +141,10 @@ if (verb === "new") {
   save({ ...t, archived: true });
   console.log(JSON.stringify({ task_id: t.id, name: t.name, project: "p", killed_agents: 1 }));
 } else if (verb === "panel") {
-  appendFileSync(join(root, "panel-tries"), "x");
+  if (!flags["--help"]) appendFileSync(join(root, "panel-tries"), "x");
   // As an older Termic answers.
   if (existsSync(join(root, "no-panel"))) fail(2, "unrecognized subcommand 'panel'");
+  if (flags["--help"]) process.exit(0);
   const t = find(words[0]);
   const file = (ext) => join(root, `${t.id}.${ext}`);
   const say = (event) => console.log(JSON.stringify(event));

@@ -11,7 +11,7 @@ use coordinator_mcp::config::{self, Config};
 use coordinator_mcp::coordinator::Coordinator;
 use coordinator_mcp::runner::termic::TermicRunner;
 use coordinator_mcp::server::{self, ADMIN_TOKEN_FILE, Decision, NewLead, Question};
-use coordinator_mcp::store::Store;
+use coordinator_mcp::store::{Store, create_private_dir};
 use coordinator_mcp::text::plain;
 use serde_json::Value;
 use tokio::process::{Child, Command};
@@ -20,7 +20,7 @@ use tokio::signal::unix::{Signal, SignalKind, signal};
 /// The Board release this program is tested with.
 const BOARD_PACKAGE: &str = "@vercel/board@0.88.0";
 
-/// Leads coding agents through a plan, three hidden reviews and a merge you approve.
+/// Leads coding agents through a plan, hidden reviews and a merge you approve.
 #[derive(Parser)]
 #[command(name = "coord", version)]
 struct Cli {
@@ -41,6 +41,8 @@ enum Cmd {
         #[arg(long)]
         target: Option<String>,
     },
+    /// Trust the folder of the reviews in Claude Code, so that it asks once and not at every review.
+    Trust,
     /// Show what runs and what waits for you.
     Status,
     /// Answer yes to a question the coordinator asked.
@@ -63,6 +65,7 @@ async fn main() -> Result<()> {
             println!("{}", api.post("leads", &NewLead { repo, target }).await?);
             Ok(())
         }
+        Cmd::Trust => trust(&home).await,
         Cmd::Status => {
             let status: Value = serde_json::from_str(&Api::new(&home, &config)?.get("status").await?)?;
             print_status(&status);
@@ -71,6 +74,17 @@ async fn main() -> Result<()> {
         Cmd::Approve { id } => decide(&Api::new(&home, &config)?, id, true).await,
         Cmd::Reject { id } => decide(&Api::new(&home, &config)?, id, false).await,
     }
+}
+
+/// Claude Code asks for each new folder whether to trust it, and every review gets a new one. A yes
+/// for the folder that holds them all covers them, and only the person can give it.
+async fn trust(home: &Path) -> Result<()> {
+    let folder = config::review_folders(home);
+    create_private_dir(&folder)?;
+    println!("Claude opens in the folder that holds all reviews. Trust it there, and then leave with /exit.");
+    let status = Command::new("claude").current_dir(&folder).status().await.context("can't run claude")?;
+    ensure!(status.success(), "claude ended with {status}");
+    Ok(())
 }
 
 async fn serve(home: PathBuf, config: Config) -> Result<()> {

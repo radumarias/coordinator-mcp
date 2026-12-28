@@ -112,9 +112,6 @@ pub struct PlanDraft {
     pub request: String,
     /// The coding tasks. Most features need one.
     pub tasks: Vec<TaskDraft>,
-    /// Three different providers. Leave out for Claude, Codex and Antigravity.
-    #[serde(default)]
-    pub reviewers: Option<Vec<Provider>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -161,7 +158,7 @@ pub enum Phase {
     Waiting,
     Coding,
     Reviewing,
-    /// All three reviews are in.
+    /// All reviews are in.
     Reviewed,
     Merged,
     Cancelled,
@@ -189,7 +186,7 @@ pub struct Task {
     pub merged: Option<String>,
 }
 
-/// The three reviews of one commit.
+/// The reviews of one commit.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Round {
     pub number: u32,
@@ -280,12 +277,13 @@ fn alias(index: usize) -> String {
 }
 
 impl Feature {
-    pub fn from_draft(id: String, uid: String, lead: String, draft: PlanDraft) -> Result<Feature> {
-        let reviewers = draft.reviewers.unwrap_or_else(|| Provider::ALL.to_vec());
-        let mut distinct = reviewers.clone();
-        distinct.sort();
-        distinct.dedup();
-        ensure!(reviewers.len() == 3 && distinct.len() == 3, "a plan needs reviews from three different providers");
+    pub fn from_draft(
+        id: String,
+        uid: String,
+        lead: String,
+        draft: PlanDraft,
+        reviewers: &[Provider],
+    ) -> Result<Feature> {
         ensure!(!draft.title.trim().is_empty(), "the plan needs a title");
         ensure!(!draft.tasks.is_empty(), "the plan has no tasks");
         for (i, t) in draft.tasks.iter().enumerate() {
@@ -341,7 +339,7 @@ impl Feature {
             title: draft.title,
             request: draft.request,
             state: FeatureState::Draft,
-            reviewers,
+            reviewers: reviewers.to_vec(),
             tasks,
         })
     }
@@ -432,7 +430,7 @@ impl Task {
         Ok(self.rounds.last().expect("just pushed"))
     }
 
-    /// Takes one review. The third one opens all three and updates the findings.
+    /// Takes one review. The last one opens them all and updates the findings.
     pub fn submit_review(&mut self, provider: Provider, review: ReviewDoc) -> Result<RoundProgress> {
         ensure!(self.phase == Phase::Reviewing, "task {} isn't being reviewed", self.key);
         let round = self.rounds.last_mut().context("no round is open")?;
@@ -500,7 +498,7 @@ impl Task {
         ensure!(
             round.target == target,
             "the reviewers compared it with {}, and work is merged into {target} now. Call request_changes with a note \
-             asking the coder to report again, and it gets three new reviews",
+             asking the coder to report again, and it gets new reviews",
             round.target
         );
         ensure!(

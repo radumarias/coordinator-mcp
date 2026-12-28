@@ -1,12 +1,15 @@
 //! What agents are told.
 
+use std::path::Path;
+
+use crate::git::REPO;
 use crate::model::{AliasedReview, Feature, Finding, FindingStatus, Lead, Task};
 use crate::review::{QUESTION_FILE, REVIEW_FILE, Verdict};
 
 /// How the lead is told to work, sent with its tools.
 pub const LEAD_INSTRUCTIONS: &str = "\
 You lead coding work for the person in this chat. You plan and coordinate; coders in their own \
-worktrees write the code, and three reviewers from different providers check every commit.
+worktrees write the code, and reviewers from different providers check every commit.
 
 1. Talk the request through, then call draft_plan. Put everything a coder needs in each task's \
 instructions, because coders and reviewers don't see this chat. One task is usually enough.
@@ -14,7 +17,7 @@ instructions, because coders and reviewers don't see this chat. One task is usua
 3. Work goes on in the background. Don't wait or poll: messages that start with [coordinator] \
 arrive here when something needs you.
 4. When a coder asks something, answer with message_agent. Ask the person if you aren't sure.
-5. When all three reviews of a task are in, call read_reviews and tell the person where the \
+5. When all reviews of a task are in, call read_reviews and tell the person where the \
 reviewers agree and where they don't. Report every blocking finding, also ones you doubt.
 6. Send findings back with request_changes. If the person accepts one as it is, call waive_finding.
 7. When nothing blocks, call merge. The program asks the person to approve it.
@@ -74,7 +77,8 @@ pub fn coder(f: &Feature, t: &Task) -> String {
     )
 }
 
-pub fn reviewer(f: &Feature, t: &Task, base: &str) -> String {
+/// `folder` is where the reviewer works, and holds the commit in a repository of its own.
+pub fn reviewer(f: &Feature, t: &Task, base: &str, folder: &Path) -> String {
     let commit = t.round().map(|r| r.commit.as_str()).unwrap_or_default();
     let blockers = t.open_blockers();
     let mut earlier = String::new();
@@ -99,16 +103,16 @@ pub fn reviewer(f: &Feature, t: &Task, base: &str) -> String {
         "[{\"id\": \"F1\", \"status\": \"fixed\", \"note\": \"optional\"}]".to_string()
     };
     format!(
-        "Review one commit. You are one of three independent reviewers, and none of you sees the \
+        "Review one commit. You review on your own, and no reviewer sees the \
          others' work.\n\n\
          # What was asked for\n\n{request}\n\n## {task}\n\n{instructions}\n{decided}{earlier}\n\
          # What to review\n\n\
-         Commit {commit}, which is checked out here. See the change with:\n\n\
+         Commit {commit}, which is checked out in the folder {REPO}. See the change there with:\n\n\
          git diff {base} {commit}\n\n\
          Look for bugs, missed requirements, security problems and missing tests. Read the code \
          around the change and run the tests if you can. Don't change any code.\n\n\
          # How to answer\n\n\
-         Write your review to {REVIEW_FILE} in this folder, then stop. It must be JSON like this:\n\n\
+         Write your review to {review_file}, then stop. It must be JSON like this:\n\n\
          {{\n  \"commit\": \"{commit}\",\n  \"verdict\": \"approve\" or \"request_changes\",\n  \
          \"summary\": \"what you checked and what you think\",\n  \"findings\": [\n    \
          {{\"severity\": \"blocking\" or \"minor\", \"file\": \"src/x.rs\", \"line\": 12, \"title\": \"...\", \"detail\": \"...\"}}\n  \
@@ -116,8 +120,10 @@ pub fn reviewer(f: &Feature, t: &Task, base: &str) -> String {
          A finding is blocking when the commit shouldn't be merged with it. Use \"request_changes\" \
          when something is blocking, and \"approve\" when nothing is. Don't say which model or \
          company you are.\n\n\
-         If you can't review without an answer, write your question to {QUESTION_FILE} and stop. \
+         If you can't review without an answer, write your question to {question_file} and stop. \
          The answer is typed to you here.",
+        review_file = folder.join(REVIEW_FILE).display(),
+        question_file = folder.join(QUESTION_FILE).display(),
         request = f.request,
         task = t.title,
         instructions = t.instructions,
@@ -135,7 +141,7 @@ pub fn changes(findings: &[Finding], note: Option<&str>, mail: &[String]) -> Str
     if let Some(note) = note {
         text += &format!("\nFrom the lead: {note}\n");
     }
-    text += "\nFix them, commit everything and call report again. The new commit gets three new reviews.";
+    text += "\nFix them, commit everything and call report again. The new commit gets new reviews.";
     if !mail.is_empty() {
         text += &format!("\n\nThis came while your work was with the reviewers:\n\n{}", mail.join("\n\n"));
     }
@@ -150,7 +156,7 @@ pub fn notice(text: &str) -> String {
 /// For the lead, when the last review of a round arrives.
 pub fn reviews_are_in(f: &Feature, t: &Task) -> String {
     notice(&format!(
-        "All three reviews of {} ({}, round {}) are in. Call read_reviews and go through them with the person.",
+        "All reviews of {} ({}, round {}) are in. Call read_reviews and go through them with the person.",
         t.key,
         f.id,
         t.rounds.len()
@@ -195,7 +201,7 @@ pub fn remind_coder() -> String {
 
 pub fn remind_reviewer(problem: &str) -> String {
     format!(
-        "[coordinator] Your review can't be used yet: {problem}. Correct {REVIEW_FILE} in this folder and stop. If \
+        "[coordinator] Your review can't be used yet: {problem}. Correct {REVIEW_FILE} in the folder you started in, and stop. If \
          something is in your way, write a question to {QUESTION_FILE} instead."
     )
 }

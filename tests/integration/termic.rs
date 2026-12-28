@@ -4,9 +4,9 @@ use std::time::Duration;
 use coordinator_mcp::model::Provider;
 use coordinator_mcp::panel::Panel;
 use coordinator_mcp::runner::termic::TermicRunner;
-use coordinator_mcp::runner::{AgentRunner, McpAccess, PanelEnd, Place, Press, StartSpec, WaitOutcome};
+use coordinator_mcp::runner::{AgentRunner, McpAccess, PanelEnd, Place, Press, Sandbox, StartSpec, WaitOutcome};
 
-use crate::support::{eventually, fake_termic, repo};
+use crate::support::{eventually, fake_termic, git, repo};
 
 fn runner(dir: &Path) -> TermicRunner {
     TermicRunner::new(fake_termic(), dir.join("agents")).with_env("FAKE_TERMIC_DIR", dir.join("termic"))
@@ -21,7 +21,7 @@ fn spec(repo: &Path) -> StartSpec {
         prompt: "Do \"it\"\nplease".into(),
         place: Place::NewWorktree { base: "main".into() },
         mcp: None,
-        sandboxed: false,
+        sandbox: Sandbox::Files,
         yolo: true,
     }
 }
@@ -34,8 +34,8 @@ async fn an_agent_is_started_messaged_waited_for_and_stopped() {
     let mcp = McpAccess { url: "http://127.0.0.1:1/agent".into(), token: "t0ken".into() };
     let a = r.start(&StartSpec { mcp: Some(mcp), ..spec(&repo) }).await.unwrap();
     assert!(r.find("f1-api").await.unwrap().unwrap().open);
-    let token_file = dir.path().join("agents/f1-api.json");
-    assert!(std::fs::read_to_string(&token_file).unwrap().contains("t0ken"));
+    let token_file = repo.join(".git/coord/f1-api.json");
+    assert!(std::fs::read_to_string(&token_file).unwrap().contains("t0ken"), "where its sandbox lets it read");
     assert!(a.path.join("README.md").exists());
     let saved = std::fs::read_to_string(dir.path().join(format!("termic/{}.task.json", a.id))).unwrap();
     assert!(saved.contains("Do \\\"it\\\"\\nplease"), "{saved}");
@@ -105,17 +105,21 @@ async fn a_reviewer_opens_in_the_folder_that_was_prepared() {
     let c = coordinator_mcp::git::head(&repo).await.unwrap();
     let place = repo.parent().unwrap().join("review");
     let path = coordinator_mcp::git::add_review_copy(&repo, &place, &c, &c).await.unwrap();
-    let review = StartSpec { place: Place::Existing { path: path.clone() }, sandboxed: true, ..spec(&repo) };
+    let review = StartSpec { place: Place::Existing { path: path.clone() }, sandbox: Sandbox::Full, ..spec(&repo) };
     let a = r.start(&review).await.unwrap();
     assert_eq!(a.path, path);
-    assert!(r.is_sandboxed(&a).await.unwrap());
+    assert!(r.is_sandboxed(&a, Sandbox::Full).await.unwrap());
     r.remove(&a).await.unwrap();
     assert!(!path.exists());
 
     coordinator_mcp::git::add_review_copy(&repo, &place, &c, &c).await.unwrap();
     std::fs::write(dir.path().join("termic/docker-by-default"), "").unwrap();
     let a = r.start(&review).await.unwrap();
-    assert_eq!(r.is_sandboxed(&a).await.unwrap(), !r.isolates(), "where there is no sandbox, none can be missing");
+    assert_eq!(
+        r.is_sandboxed(&a, Sandbox::Full).await.unwrap(),
+        !r.isolates(),
+        "where there is no sandbox, none can be missing"
+    );
 }
 
 #[tokio::test]
@@ -197,4 +201,36 @@ async fn a_panel_says_why_it_ended() {
     assert!(gone.contains("nobody"), "{gone}");
     std::fs::write(dir.path().join("termic/no-panel"), "").unwrap();
     assert_eq!(open(&a.id).await.unwrap(), PanelEnd::Unsupported);
+}
+
+#[tokio::test]
+async fn the_token_of_a_lead_is_out_of_git_and_out_of_reach_for_coders() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = repo(dir.path());
+    let r = runner(dir.path());
+    let mcp = McpAccess { url: "http://127.0.0.1:1/lead".into(), token: "t0ken".into() };
+    let lead = StartSpec { name: "lead".into(), place: Place::MainCheckout, mcp: Some(mcp), ..spec(&repo) };
+    let a = r.start(&lead).await.unwrap();
+    let file = repo.join(".coord/lead.json");
+    assert!(std::fs::read_to_string(&file).unwrap().contains("t0ken"), "coders can read .git, and not this");
+    assert_eq!(git(&repo, &["status", "--porcelain", "--untracked-files=all"]), "");
+    r.stop(&a).await.unwrap();
+    assert!(!file.exists());
+}
+
+#[tokio::test]
+async fn only_a_newer_termic_sees_what_an_agent_asks_at_its_start() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(runner(dir.path()).sees_questions().await);
+    std::fs::write(dir.path().join("termic/no-panel"), "").unwrap();
+    assert!(!runner(dir.path()).sees_questions().await);
+}
+
+#[tokio::test]
+async fn termic_says_which_agents_are_there() {
+    let dir = tempfile::tempdir().unwrap();
+    let r = runner(dir.path());
+    assert_eq!(r.available().await.unwrap(), Provider::ALL);
+    std::fs::write(dir.path().join("termic/missing-agents"), "codex").unwrap();
+    assert_eq!(r.available().await.unwrap(), [Provider::Claude, Provider::Antigravity]);
 }

@@ -1,5 +1,7 @@
 use coordinator_mcp::model::{Action, AgentRef, Approval, Feature, FeatureState, Lead, Phase, Provider, State};
 use coordinator_mcp::panel::{Item, Panel, REJECT, view};
+use coordinator_mcp::review::ReviewDoc;
+use serde_json::json;
 
 use crate::plan::{draft, task};
 use crate::rounds::{C1, approve, block};
@@ -11,7 +13,7 @@ fn agent(name: &str) -> AgentRef {
 /// One lead whose feature runs, with these tasks. The first one is being written.
 fn running(tasks: &[(&str, &[&str])]) -> State {
     let drafts = tasks.iter().map(|(key, needs)| task(key, needs)).collect();
-    let mut f = Feature::from_draft("f1".into(), "ab12cd".into(), "l1".into(), draft(drafts)).unwrap();
+    let mut f = Feature::from_draft("f1".into(), "ab12cd".into(), "l1".into(), draft(drafts), &Provider::ALL).unwrap();
     f.state = FeatureState::Running;
     f.release_tasks();
     f.tasks[0].worker.agent = Some(agent("coder"));
@@ -111,7 +113,7 @@ fn a_running_task_says_where_it_is_and_who_works_on_it() {
 }
 
 #[test]
-fn a_review_that_is_in_stays_sealed_until_all_three_are() {
+fn a_review_that_is_in_stays_sealed_until_all_are() {
     let mut s = running(&[("api", &[])]);
     in_review(&mut s);
     let t = &mut s.features[0].tasks[0];
@@ -126,8 +128,8 @@ fn a_review_that_is_in_stays_sealed_until_all_three_are() {
     let p = show(&s);
     let api = &section(&p, "Running")[0];
     assert_eq!(
-        api.detail.as_deref(),
-        Some("All three reviews are in: 1 blocking finding. The lead decides what is next")
+        api.detail.as_deref().and_then(|d| d.lines().next()),
+        Some("All reviews are in: 1 blocking finding. The lead decides what is next.")
     );
     assert_eq!(agents(api)[2], ("Codex, reviewer", "In", false));
 }
@@ -156,6 +158,27 @@ fn an_agent_that_is_stuck_needs_the_person_and_one_that_asked_does_not() {
     slot.worker.watch.attention = Some("waits for input".into());
     let p = show(&s);
     assert_eq!(agents(&section(&p, "Needs you")[0]), [("Codex, reviewer", "", true)]);
+}
+
+#[test]
+fn reviews_can_be_read_once_all_are_in() {
+    let mut s = running(&[("api", &[])]);
+    in_review(&mut s);
+    let review = |p: Provider| {
+        let text = json!({"commit": C1, "verdict": "approve", "summary": format!("{p} looked"),
+            "findings": [{"severity": "minor", "file": "a.rs", "line": 3, "title": "A typo", "detail": "teh"}]});
+        ReviewDoc::parse(&text.to_string(), C1, &[]).unwrap()
+    };
+    let detail = |s: &State| section(&show(s), "Running")[0].detail.clone().unwrap();
+    let t = |s: &mut State, p| s.features[0].tasks[0].submit_review(p, review(p)).unwrap();
+    t(&mut s, Provider::Claude);
+    t(&mut s, Provider::Codex);
+    assert!(detail(&s).contains("2 of 3 in") && !detail(&s).contains("looked"));
+    t(&mut s, Provider::Antigravity);
+    let all = detail(&s);
+    for needle in ["All reviews are in", "Reviewer A approves", "Codex looked", "A typo", "a.rs:3", "teh"] {
+        assert!(all.contains(needle), "{needle} is missing: {all}");
+    }
 }
 
 #[test]

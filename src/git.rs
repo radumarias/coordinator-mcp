@@ -9,6 +9,8 @@ use tokio::process::Command;
 
 /// How many commits before the reviewed ones a reviewer can look back on.
 const HISTORY: u32 = 50;
+/// The folder with the commit, in the folder of its reviewer.
+pub const REPO: &str = "repo";
 
 #[derive(Debug)]
 pub enum MergeError {
@@ -118,12 +120,18 @@ fn review_copy(place: &Path) -> PathBuf {
     place.join(place.file_name().unwrap_or_default())
 }
 
+/// What all worktrees of a repository share: its `.git`.
+pub async fn common_dir(repo: &Path) -> Result<PathBuf> {
+    Ok(git(repo, &["rev-parse", "--path-format=absolute", "--git-common-dir"]).await?.into())
+}
+
 /// Puts `commit` in a new folder inside `place`, for a reviewer, and returns that folder. One left
 /// there by a crash is replaced.
 ///
 /// The folder is listed as a worktree of the repository, which is what Termic asks for. But it
-/// holds a small repository of its own, so a sandboxed reviewer can't change anything in the real
-/// one.
+/// holds a small repository of its own in [`REPO`], so a sandboxed reviewer can't change anything in
+/// the real one. The folder itself is no repository, because agents ask for each new repository
+/// whether to trust it.
 pub async fn add_review_copy(repo: &Path, place: &Path, commit: &str, base: &str) -> Result<PathBuf> {
     remove_review_copy(repo, place).await?;
     let path = &review_copy(place);
@@ -131,13 +139,15 @@ pub async fn add_review_copy(repo: &Path, place: &Path, commit: &str, base: &str
     // The lock keeps it listed while it has no `.git`.
     std::fs::remove_file(path.join(".git"))?;
     let format = git(repo, &["rev-parse", "--show-object-format"]).await?;
-    git(path, &["init", "--quiet", "--object-format", &format]).await?;
+    let copy = &path.join(REPO);
+    std::fs::create_dir(copy)?;
+    git(copy, &["init", "--quiet", "--object-format", &format]).await?;
     let ahead: u32 = git(repo, &["rev-list", "--count", &format!("{base}..{commit}")]).await?.parse()?;
     let depth = (ahead + HISTORY).to_string();
-    git(path, &["fetch", "--quiet", "--no-tags", "--depth", &depth, text(repo)?, commit]).await?;
+    git(copy, &["fetch", "--quiet", "--no-tags", "--depth", &depth, text(repo)?, commit]).await?;
     // Files in Git LFS aren't there to copy, so they stay pointers.
     let no_lfs = ["-c", "filter.lfs.smudge=", "-c", "filter.lfs.process=", "-c", "filter.lfs.required=false"];
-    git(path, &[&no_lfs[..], &["checkout", "--quiet", "--detach", commit]].concat()).await?;
+    git(copy, &[&no_lfs[..], &["checkout", "--quiet", "--detach", commit]].concat()).await?;
     Ok(path.clone())
 }
 

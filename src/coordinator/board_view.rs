@@ -1,6 +1,6 @@
 //! What Board is told at each step of the plan: one function for each change of state.
 //!
-//! Every task has a code task on Board for each round, three review tasks that wait for it, and
+//! Every task has a code task on Board for each round, the review tasks that wait for it, and
 //! one merge task that waits for whatever is last.
 
 use super::COORDINATOR;

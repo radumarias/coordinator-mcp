@@ -24,6 +24,16 @@ fn a_mistyped_key_is_an_error() {
 }
 
 #[test]
+fn the_person_chooses_who_reviews() {
+    use coordinator_mcp::model::Provider::{Antigravity, Claude, Codex};
+    assert_eq!(Config::parse("").unwrap().reviewers, [Claude, Codex, Antigravity]);
+    assert_eq!(Config::parse("reviewers = [\"claude\", \"codex\"]").unwrap().reviewers, [Claude, Codex]);
+    for bad in ["[]", "[\"claude\", \"claude\"]", "[\"gemini\"]"] {
+        assert!(Config::parse(&format!("reviewers = {bad}")).is_err(), "{bad}");
+    }
+}
+
+#[test]
 fn a_command_for_the_person_names_an_unusual_data_folder() {
     let usual = std::env::home_dir().unwrap().join(".coord");
     assert_eq!(command(&usual, "approve 3"), "coord approve 3");
@@ -32,4 +42,10 @@ fn a_command_for_the_person_names_an_unusual_data_folder() {
         "COORD_HOME='/Users/u/.coord-panel' coord approve 3"
     );
     assert_eq!(command("/Users/u/it's".as_ref(), "serve"), r"COORD_HOME='/Users/u/it'\''s' coord serve");
+}
+
+#[test]
+fn only_available_agents_is_the_persons_choice() {
+    assert!(!Config::parse("").unwrap().only_available_agents, "a review that is left out unasked is no review");
+    assert!(Config::parse("only_available_agents = true").unwrap().only_available_agents);
 }

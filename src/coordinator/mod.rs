@@ -28,7 +28,7 @@ use crate::model::{
 };
 use crate::prompts;
 use crate::review::ReviewFolder;
-use crate::runner::{AgentRunner, McpAccess, Place, StartSpec};
+use crate::runner::{AgentRunner, McpAccess, Place, Sandbox, StartSpec};
 use crate::store::Store;
 use crate::text::plain;
 use seat::Seat;
@@ -185,7 +185,7 @@ impl Coordinator {
     fn check_isolation(&self) -> Result<()> {
         ensure!(
             self.config.reviewer_isolation == Isolation::BestEffort || self.runner.isolates(),
-            "the three reviewers can't be kept apart here, because Termic's sandbox exists only on macOS. To go on \
+            "the reviewers can't be kept apart here, because Termic's sandbox exists only on macOS. To go on \
              without it, the person can set reviewer_isolation = \"best-effort\" in {}",
             self.home.join("config.toml").display()
         );
@@ -274,10 +274,15 @@ impl Coordinator {
                 prompt: prompts::lead(&lead, busy),
                 place: Place::MainCheckout,
                 mcp: Some(McpAccess { url: format!("{}/lead", self.config.url()), token }),
-                sandboxed: false,
+                sandbox: Sandbox::Files,
                 yolo: false,
             })
             .await?;
+        if let Err(e) = self.check_sandbox(&agent, Sandbox::Files).await {
+            self.runner.stop(&agent).await?;
+            self.runner.remove(&agent).await?;
+            return Err(e);
+        }
         let name = agent.name.clone();
         self.change(|s| {
             if let Some(l) = s.leads.iter_mut().find(|l| l.id == lead.id) {
@@ -292,11 +297,21 @@ impl Coordinator {
     // The plan.
 
     pub async fn draft_plan(&self, lead: &str, draft: PlanDraft) -> Result<Value> {
+        let mut reviewers = self.config.reviewers.clone();
+        if self.config.only_available_agents {
+            let there = self.runner.available().await?;
+            for t in &draft.tasks {
+                let coder = t.coder.unwrap_or(Provider::Claude);
+                ensure!(there.contains(&coder), "{coder} isn't available in Termic, so it can't write task {}", t.key);
+            }
+            reviewers.retain(|r| there.contains(r));
+            ensure!(!reviewers.is_empty(), "none of the reviewers in config.toml is available in Termic");
+        }
         let feature = self
             .store
             .update(|s| {
                 let id = format!("f{}", s.features.len() + 1);
-                let f = Feature::from_draft(id, new_uid(), lead.into(), draft)?;
+                let f = Feature::from_draft(id, new_uid(), lead.into(), draft, &reviewers)?;
                 s.features.push(f.clone());
                 Ok(f)
             })
@@ -422,7 +437,7 @@ impl Coordinator {
     pub async fn propose_merge(&self, lead: &str, feature: &str, task: &str) -> Result<Approval> {
         let (t, commit, target) = self.mergeable(lead, feature, task).await?;
         let mut question = format!(
-            "Merge {task} ({}) into {target}?\n\nCommit {commit} has all three reviews, and no blocking \
+            "Merge {task} ({}) into {target}?\n\nCommit {commit} has all its reviews, and no blocking \
              finding is open.",
             t.title
         );
@@ -624,7 +639,7 @@ impl Coordinator {
                 Ok(send.len())
             })
             .await?;
-        Ok(format!("{task} is back with its coder, with {count} findings. The next commit gets three new reviews."))
+        Ok(format!("{task} is back with its coder, with {count} findings. The next commit gets new reviews."))
     }
 
     // Conversation.
@@ -774,7 +789,7 @@ impl Coordinator {
             return Ok(format!("{commit} has its reviews already, so it is ready as it is. Stop here."));
         }
         Ok(format!(
-            "Three reviewers are checking {commit}. Stop here and change nothing: what they find is typed to you."
+            "The reviewers are checking {commit}. Stop here and change nothing: what they find is typed to you."
         ))
     }
 
@@ -842,7 +857,7 @@ fn task_status(s: &State, f: &Feature, t: &Task, needs: &mut Vec<String>) -> Val
         needs.extend(worker.watch.attention.iter().map(|a| format!("{seat} {a}")));
     }
     if t.phase == Phase::Reviewed {
-        needs.push(format!("{} ({}): all three reviews are in, and it waits for a decision", t.key, f.id));
+        needs.push(format!("{} ({}): all reviews are in, and it waits for a decision", t.key, f.id));
         v["open_blocking"] = json!(t.open_blockers().len());
     }
     if let Some(sha) = &t.merged {

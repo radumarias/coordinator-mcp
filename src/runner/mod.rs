@@ -32,6 +32,15 @@ pub struct McpAccess {
     pub token: String,
 }
 
+/// What an agent is kept from. Its files are its own folder and what its program needs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sandbox {
+    /// Other files. It can reach the network, and so the coordinator.
+    Files,
+    /// Other files and the network, except what its program needs.
+    Full,
+}
+
 #[derive(Debug, Clone)]
 pub struct StartSpec {
     /// Unique among live agents.
@@ -43,8 +52,7 @@ pub struct StartSpec {
     pub prompt: String,
     pub place: Place,
     pub mcp: Option<McpAccess>,
-    /// Keep the agent away from everything outside its worktree.
-    pub sandboxed: bool,
+    pub sandbox: Sandbox,
     /// Let it work without asking for permission at each step.
     pub yolo: bool,
 }
@@ -105,8 +113,13 @@ pub trait AgentRunner: Send + Sync {
         lists: watch::Receiver<Panel>,
         presses: mpsc::Sender<Press>,
     ) -> Result<PanelEnd>;
-    /// Whether this agent runs in the sandbox, where there is one.
-    async fn is_sandboxed(&self, agent: &AgentRef) -> Result<bool>;
-    /// Whether `sandboxed` keeps agents out of each other's folders on this machine.
+    /// Whether an agent that asks something before it has begun is seen to wait for input, and
+    /// `send` refuses to type into that question.
+    async fn sees_questions(&self) -> bool;
+    /// The providers that agents can be started from now.
+    async fn available(&self) -> Result<Vec<Provider>>;
+    /// Whether this agent runs in this sandbox, where there is one.
+    async fn is_sandboxed(&self, agent: &AgentRef, sandbox: Sandbox) -> Result<bool>;
+    /// Whether [`Sandbox::Full`] keeps agents out of each other's folders on this machine.
     fn isolates(&self) -> bool;
 }

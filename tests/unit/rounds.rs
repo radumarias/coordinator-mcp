@@ -9,7 +9,8 @@ const C2: &str = "2222222222222222222222222222222222222222";
 const ALL: [Provider; 3] = Provider::ALL;
 
 fn coding() -> Task {
-    let f = Feature::from_draft("f1".into(), "ab12cd".into(), "l1".into(), draft(vec![task("api", &[])])).unwrap();
+    let f =
+        Feature::from_draft("f1".into(), "ab12cd".into(), "l1".into(), draft(vec![task("api", &[])]), &ALL).unwrap();
     let mut t = f.tasks.into_iter().next().unwrap();
     t.phase = Phase::Coding;
     t

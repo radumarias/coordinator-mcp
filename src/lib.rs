@@ -1,7 +1,7 @@
 //! A local coordinator for coding agents.
 //!
 //! A lead agent talks to it over MCP. It keeps the plan, starts coders and reviewers through an
-//! [`runner::AgentRunner`], keeps the three reviews of a commit sealed until all are in, and
+//! [`runner::AgentRunner`], keeps the reviews of a commit sealed until all are in, and
 //! merges only what was reviewed and approved. A local Vercel Board holds the tasks and the
 //! agents' discussions.
 

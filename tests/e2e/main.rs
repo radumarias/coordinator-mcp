@@ -37,8 +37,11 @@ async fn from_chat_to_merge(protocol: Protocol) {
     let c = w.finish(&agent, &coder, "retry.rs", "fn retry() {}\n").await;
 
     let reviewer = w.agent("f1-api_r1-codex").await;
-    assert_eq!(git(&reviewer.path(), &["rev-parse", "HEAD"]), c);
-    assert!(reviewer.path().join(".git").is_dir(), "its sandbox gives it no way into the repository");
+    let copy = reviewer.path().join("repo");
+    assert_eq!(git(&copy, &["rev-parse", "HEAD"]), c);
+    assert!(copy.join(".git").is_dir(), "its sandbox gives it no way into the repository");
+    assert_eq!(agent.info["sandbox"], "enforce-fs");
+    assert_eq!(w.agent("coord-lead").await.info["sandbox"], "enforce-fs");
     assert_eq!(reviewer.info["sandbox"], "enforce");
     assert!(reviewer.info["args"].as_array().unwrap().is_empty(), "a reviewer gets no way to reach the coordinator");
     w.all_approve("f1-api", 1, &c, &[]).await;
@@ -1252,4 +1255,91 @@ async fn agents_are_grouped_under_their_lead() {
     for name in ["f1-api", "f1-api_r1-codex"] {
         assert_eq!(w.agent(name).await.info["group"], chat.info["id"], "{name}");
     }
+}
+
+#[tokio::test]
+async fn a_question_at_the_start_reaches_the_person_and_the_task_comes_after_it() {
+    let w = World::new().await;
+    let lead = w.lead(Person::Approves, Protocol::Current).await;
+    let lost = w.termic_has("prompts-get-lost");
+    let asks = w.termic_has("asks-at-start");
+    w.started(&lead, &[("api", &[])]).await;
+    let agent = w.agent("f1-api").await;
+    let stuck = w.agent("coord-lead").await.asked("The coder of api waits for input").await;
+    assert_eq!(stuck["tasks"][0]["task"], agent.info["id"], "it opens from there");
+    assert!(w.coord_says(&["status"]).contains("waits for input"));
+    assert!(agent.inbox().is_empty(), "nothing is typed into the question");
+    std::fs::remove_file(asks).unwrap();
+    std::fs::remove_file(lost).unwrap();
+    agent.stops();
+    agent.told("# Your task: Build api").await;
+    assert_eq!(agent.inbox().len(), 1);
+}
+
+#[tokio::test]
+async fn an_older_termic_types_nothing_into_an_agent_that_never_began() {
+    let w = World::new().await;
+    w.termic_has("no-panel");
+    let lead = w.lead(Person::Approves, Protocol::Current).await;
+    w.termic_has("prompts-get-lost");
+    w.started(&lead, &[("api", &[])]).await;
+    w.agent("coord-lead").await.told("hasn't begun").await;
+    assert!(w.agent("f1-api").await.inbox().is_empty(), "it may be asking whether to trust the folder");
+}
+
+#[tokio::test]
+async fn two_reviewers_are_enough_when_the_person_says_so() {
+    let mut w = World::new().await;
+    w.set(r#"reviewers = ["claude", "codex"]"#).await;
+    let lead = w.lead(Person::Approves, Protocol::Current).await;
+    let f = w.started(&lead, &[("api", &[])]).await;
+    assert!(lead.chat.asked.lock().unwrap()[0].contains("Claude, Codex review every commit"));
+    let (agent, coder) = w.coder("f1-api").await;
+    let c = w.finish(&agent, &coder, "a.rs", "1").await;
+    w.review("f1-api", 1, "claude", approve(&c, &[])).await;
+    assert!(lead.call("merge", json!({"feature": f, "task": "api"})).await.is_err());
+    w.review("f1-api", 1, "codex", approve(&c, &[])).await;
+    assert_eq!(w.reviews(&lead, &f, "api").await["reviews"].as_array().unwrap().len(), 2);
+    lead.call("merge", json!({"feature": f, "task": "api"})).await.unwrap();
+    assert!(!w.agents().iter().any(|a| a.name().contains("antigravity")));
+}
+
+#[tokio::test]
+async fn a_reviewer_whose_program_is_missing_is_reported_at_once() {
+    let w = World::new().await;
+    let lead = w.lead(Person::Approves, Protocol::Current).await;
+    w.started(&lead, &[("api", &[])]).await;
+    let (agent, coder) = w.coder("f1-api").await;
+    w.termic_has("programs-are-missing");
+    w.finish(&agent, &coder, "a.rs", "1").await;
+    let told = w.agent("coord-lead").await.told("Codex reviewer").await;
+    assert!(told.contains("installed") && told.contains("reviewers"), "{told}");
+    w.agent("coord-lead").await.asked("installed").await;
+}
+
+#[tokio::test]
+async fn only_agents_that_are_there_get_work_when_the_person_says_so() {
+    let mut w = World::new().await;
+    w.set("only_available_agents = true").await;
+    std::fs::write(w.termic_has("missing-agents"), "codex").unwrap();
+    let lead = w.lead(Person::Approves, Protocol::Current).await;
+
+    let by_codex = json!({"title": "T", "request": "r", "tasks": [
+        {"key": "api", "title": "A", "instructions": "i", "coder": "codex"}]});
+    let refused = lead.call("draft_plan", by_codex).await.unwrap_err().to_string();
+    assert!(refused.contains("Codex") && refused.contains("api"), "{refused}");
+
+    let f = w.started(&lead, &[("api", &[])]).await;
+    assert!(lead.chat.asked.lock().unwrap()[0].contains("Claude, Antigravity review every commit"));
+    let (agent, coder) = w.coder("f1-api").await;
+    let c = w.finish(&agent, &coder, "a.rs", "1").await;
+    for provider in ["claude", "antigravity"] {
+        w.review("f1-api", 1, provider, approve(&c, &[])).await;
+    }
+    assert_eq!(w.reviews(&lead, &f, "api").await["reviews"].as_array().unwrap().len(), 2);
+    lead.call("merge", json!({"feature": f, "task": "api"})).await.unwrap();
+
+    std::fs::write(w.termic_has("missing-agents"), "claude codex agy").unwrap();
+    let plan = json!({"title": "T", "request": "r", "tasks": [{"key": "b", "title": "B", "instructions": "i"}]});
+    assert!(lead.call("draft_plan", plan).await.is_err());
 }

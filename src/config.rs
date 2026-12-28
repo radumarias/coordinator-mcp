@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 
+use crate::model::Provider;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Isolation {
@@ -20,6 +22,10 @@ pub enum Isolation {
 pub struct Config {
     /// Where the coordinator listens. Loopback only.
     pub listen: String,
+    /// Who reviews every commit.
+    pub reviewers: Vec<Provider>,
+    /// Leave out reviewers that aren't enabled in Termic and installed, and refuse such coders.
+    pub only_available_agents: bool,
     pub reviewer_isolation: Isolation,
     pub board: BoardConfig,
     pub termic: TermicConfig,
@@ -57,6 +63,8 @@ impl Default for Config {
     fn default() -> Self {
         Config {
             listen: "127.0.0.1:4110".into(),
+            reviewers: Provider::ALL.to_vec(),
+            only_available_agents: false,
             reviewer_isolation: Isolation::Required,
             board: BoardConfig::default(),
             termic: TermicConfig::default(),
@@ -90,6 +98,13 @@ impl Config {
     pub fn parse(text: &str) -> Result<Config> {
         let config: Config = toml::from_str(text)?;
         ensure!(config.address()?.ip().is_loopback(), "listen must be a loopback address, such as 127.0.0.1:4110");
+        let mut distinct = config.reviewers.clone();
+        distinct.sort();
+        distinct.dedup();
+        ensure!(
+            !distinct.is_empty() && distinct.len() == config.reviewers.len(),
+            "reviewers must name one or more of claude, codex and antigravity, each once"
+        );
         let board = reqwest::Url::parse(&config.board.url).context("board.url isn't a URL")?;
         ensure!(
             board.host_str() == Some("127.0.0.1"),
@@ -114,6 +129,11 @@ pub fn command(home: &Path, args: &str) -> String {
         return format!("coord {args}");
     }
     format!("COORD_HOME='{}' coord {args}", home.display().to_string().replace('\'', r"'\''"))
+}
+
+/// Holds the folder of every review.
+pub fn review_folders(home: &Path) -> PathBuf {
+    home.join("worktrees")
 }
 
 /// The data folder: `$COORD_HOME`, or `~/.coord`.

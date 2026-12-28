@@ -145,7 +145,7 @@ impl LeadTools {
         Ok(answer(self.0.read_thread(Some(&lead), &a.feature).await))
     }
 
-    #[tool(description = "Read the three reviews of a task's commit. It refuses until all three are in.")]
+    #[tool(description = "Read the reviews of a task's commit. It refuses until all of them are in.")]
     async fn read_reviews(&self, LeadId(lead): LeadId, Parameters(a): Parameters<TaskArgs>) -> Called {
         Ok(answer(self.0.read_reviews(&lead, &a.feature, &a.task).await))
     }

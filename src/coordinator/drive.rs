@@ -5,17 +5,18 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, ensure};
 
 use super::seat::Seat;
 use super::{COORDINATOR, Coordinator, ask, board_view, fresh_watch, new_token, now, token_sha};
+use crate::config;
 use crate::git;
 use crate::model::{
     AgentRef, Feature, FeatureState, Lead, Phase, Provider, Recipient, Retired, State, Task, Watch, Worker,
 };
 use crate::prompts;
 use crate::review::{Answer, ReviewFolder};
-use crate::runner::{McpAccess, Place, StartSpec, WaitOutcome};
+use crate::runner::{McpAccess, Place, Sandbox, StartSpec, WaitOutcome};
 
 /// How long to pause before an idle agent is looked at again, or a failed step is repeated.
 const PAUSE: Duration = Duration::from_secs(5);
@@ -24,6 +25,10 @@ const LONG: u32 = 12;
 /// A wait that took this long means the agent was working.
 const WORKED: Duration = Duration::from_secs(3);
 const STOP_ATTEMPTS: u32 = 5;
+
+const ASKS: &str = "waits for input";
+const UNSEEN: &str = "hasn't begun, and may be asking something. Look at its tab. If it asks nothing there, cancel \
+                      the plan and start it again";
 
 #[derive(Debug, Clone)]
 enum Job {
@@ -179,7 +184,9 @@ impl Coordinator {
                 match started {
                     Ok(agent) => {
                         worker.agent = Some(agent);
-                        worker.watch = fresh_watch();
+                        // Why the one before it is gone, until this one is at work.
+                        let attention = worker.watch.attention.take().filter(|_| worker.replaced > 0);
+                        worker.watch = Watch { attention, ..fresh_watch() };
                         board_view::taken(s, seat);
                         if seat.reviewer.is_none() {
                             board_view::say(s, f, COORDINATOR, None, format!("{} works on {}.", t.coder, t.key));
@@ -216,14 +223,24 @@ impl Coordinator {
                 self.runner.start(&spec).await?
             }
         };
-        if seat.reviewer.is_some() && !self.runner.is_sandboxed(&agent).await? {
-            self.put_away(&agent, Some(&lead.repo)).await?;
-            bail!(
-                "Termic didn't use its own sandbox. If this project runs in Docker by default, turn that off in the \
-                 project's settings in Termic"
-            );
+        let (sandbox, review_of) = match seat.reviewer {
+            Some(_) => (Sandbox::Full, Some(lead.repo.as_path())),
+            None => (Sandbox::Files, None),
+        };
+        if let Err(e) = self.check_sandbox(&agent, sandbox).await {
+            self.put_away(&agent, review_of).await?;
+            return Err(e);
         }
         Ok(agent)
+    }
+
+    pub(super) async fn check_sandbox(&self, agent: &AgentRef, sandbox: Sandbox) -> Result<()> {
+        ensure!(
+            self.runner.is_sandboxed(agent, sandbox).await?,
+            "Termic didn't use its own sandbox. If this project runs in Docker by default, turn that off in the \
+             project's settings in Termic"
+        );
+        Ok(())
     }
 
     async fn coder_spec(&self, name: String, f: &Feature, t: &Task, lead: &Lead) -> Result<StartSpec> {
@@ -243,7 +260,7 @@ impl Coordinator {
             prompt: prompts::coder(f, t),
             place: Place::NewWorktree { base: git::clear_name(&lead.repo, &lead.target).await? },
             mcp: Some(McpAccess { url: format!("{}/agent", self.config.url()), token }),
-            sandboxed: false,
+            sandbox: Sandbox::Files,
             yolo: true,
         })
     }
@@ -261,23 +278,22 @@ impl Coordinator {
         let commit = &round.commit;
         let base = git::merge_base(&lead.repo, &round.target, commit).await?;
         let path = git::add_review_copy(&lead.repo, &self.review_place(&name), commit, &base).await?;
-        ReviewFolder(path.clone()).clear();
         Ok(StartSpec {
             name,
             repo: lead.repo.clone(),
             provider,
             beside: lead.agent.as_ref().map(|a| a.id.clone()),
-            prompt: prompts::reviewer(f, t, &base),
+            prompt: prompts::reviewer(f, t, &base, &path),
             place: Place::Existing { path },
             mcp: None,
-            sandboxed: true,
+            sandbox: Sandbox::Full,
             yolo: true,
         })
     }
 
     /// The folder that holds a reviewer's own.
     fn review_place(&self, agent: &str) -> PathBuf {
-        self.home.join("worktrees").join(agent)
+        config::review_folders(&self.home).join(agent)
     }
 
     // Watching.
@@ -293,7 +309,8 @@ impl Coordinator {
             let outcome = self.runner.wait(&agent.id, Duration::from_secs(timing.wait_secs)).await;
             if matches!(outcome, Ok(WaitOutcome::Running)) || began.elapsed() > WORKED {
                 idle_since = Instant::now();
-                if outcome.is_ok() && worker.prompt.is_some() {
+                // After a question at its start it may only have taken the answer.
+                if outcome.is_ok() && worker.prompt.is_some() && worker.watch.attention.is_none() {
                     self.change(|s| {
                         seat.find_mut(s).into_iter().for_each(|w| w.prompt = None);
                         Ok(())
@@ -323,6 +340,7 @@ impl Coordinator {
             };
             let Some((_, worker)) = self.watched(seat).await else { return Ok(()) };
             let watch = worker.watch;
+            let unbegun = worker.prompt.is_some();
             let idle = idle_since.elapsed().min(Duration::from_millis(now().saturating_sub(watch.since)));
             // A reviewer isn't brought back, because Termic would work out its sandbox anew.
             if seat.reviewer.is_some()
@@ -334,19 +352,25 @@ impl Coordinator {
             }
             let attention = match outcome {
                 Ok(WaitOutcome::Running) => None,
-                Ok(WaitOutcome::NeedsInput) => Some("waits for input".to_string()),
+                Ok(WaitOutcome::NeedsInput) => Some(ASKS.to_string()),
                 Err(why) => Some(why),
                 Ok(WaitOutcome::Stopped) if watch.attempts >= timing.max_nudges => {
                     // Already reported, or about to be.
                     let told = watch.attention.is_some() || idle >= nudge_after;
                     told.then(|| "stopped with its work unfinished, and reminders didn't help".to_string())
                 }
+                // It may be asking whether to trust the folder, and a message would answer that.
+                Ok(WaitOutcome::Stopped) if unbegun && idle >= nudge_after && !self.runner.sees_questions().await => {
+                    Some(UNSEEN.to_string())
+                }
                 Ok(WaitOutcome::Stopped) => {
-                    if idle >= nudge_after {
+                    // Its prompt was held back while it asked something, and that is answered now.
+                    let answered = unbegun && watch.attention.as_deref() == Some(ASKS);
+                    if answered || idle >= nudge_after {
                         // One that never began may not have its prompt.
                         self.remind(seat, agent, worker.prompt.unwrap_or(reminder)).await?;
                     }
-                    None
+                    watch.attention.clone().filter(|_| unbegun && !answered && worker.replaced > 0)
                 }
             };
             let pause = if attention.is_some() { self.pause() * LONG } else { self.pause() };
@@ -374,10 +398,18 @@ impl Coordinator {
             let lead = s.feature(&seat.feature)?.lead.clone();
             let Some(w) = seat.find_mut(s) else { return Ok(()) };
             let times = w.replaced + 1;
+            let unbegun = w.prompt.is_some();
             // Each one waits longer for its start than the one before.
             let watch = Watch { attempts: w.replaced, ..fresh_watch() };
             *w = Worker { replaced: times, watch, ..Worker::reviewer() };
             s.retire(&lead, gone, true);
+            if unbegun {
+                let why = format!(
+                    "ended before it began. Check that {provider} is installed and signed in. To leave it out of new \
+                     plans, set `reviewers` in config.toml and restart coord serve"
+                );
+                return set_attention(s, seat, Some(why));
+            }
             if times == self.config.timing.max_nudges {
                 let text = format!(
                     "{seat} ended {times} times without a review. Another one is started each time, but a person \
@@ -395,7 +427,11 @@ impl Coordinator {
             if let Some(w) = seat.find_mut(s) {
                 w.watch.attempts += 1;
                 w.watch.since = now();
-                s.tell(seat.recipient(agent), text);
+                let to = seat.recipient(agent);
+                // It may still wait from last time.
+                if !s.letters.iter().any(|l| l.to == to && l.text == text) {
+                    s.tell(to, text);
+                }
             }
             Ok(())
         })

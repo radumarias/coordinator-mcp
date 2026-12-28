@@ -11,30 +11,18 @@ pub fn task(key: &str, needs: &[&str]) -> TaskDraft {
 }
 
 pub fn draft(tasks: Vec<TaskDraft>) -> PlanDraft {
-    PlanDraft { title: "Retry uploads".into(), request: "Add retry".into(), tasks, reviewers: None }
+    PlanDraft { title: "Retry uploads".into(), request: "Add retry".into(), tasks }
 }
 
 pub fn build(d: PlanDraft) -> anyhow::Result<Feature> {
-    Feature::from_draft("f1".into(), "ab12cd".into(), "l1".into(), d)
+    Feature::from_draft("f1".into(), "ab12cd".into(), "l1".into(), d, &Provider::ALL)
 }
 
 #[test]
-fn a_plan_gets_three_providers_by_default() {
+fn a_plan_gets_the_reviewers_from_the_settings() {
     let f = build(draft(vec![task("api", &[])])).unwrap();
     assert_eq!(f.reviewers, vec![Provider::Claude, Provider::Codex, Provider::Antigravity]);
     assert_eq!(f.tasks[0].coder, Provider::Claude);
-}
-
-#[test]
-fn fewer_than_three_different_reviewers_is_refused() {
-    for reviewers in
-        [vec![], vec![Provider::Claude, Provider::Codex], vec![Provider::Claude, Provider::Codex, Provider::Codex]]
-    {
-        let mut d = draft(vec![task("api", &[])]);
-        d.reviewers = Some(reviewers);
-        let err = build(d).unwrap_err().to_string();
-        assert!(err.contains("three different providers"), "{err}");
-    }
 }
 
 #[test]

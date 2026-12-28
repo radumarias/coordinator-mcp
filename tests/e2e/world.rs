@@ -158,6 +158,10 @@ impl World {
         self.command().args(args).output().unwrap()
     }
 
+    pub fn coord_says(&self, args: &[&str]) -> String {
+        String::from_utf8(self.coord(args).stdout).unwrap()
+    }
+
     pub async fn start_daemon(&mut self) {
         // Written once it listens.
         let token = self.home().join("admin.token");
@@ -198,6 +202,15 @@ impl World {
     }
 
     /// Turns something on that the stand-in for Termic can do, until the file is removed.
+    /// Adds a line to the settings, and starts the coordinator again.
+    pub async fn set(&mut self, line: &str) {
+        self.kill_daemon();
+        let file = self.home().join("config.toml");
+        let config = std::fs::read_to_string(&file).unwrap();
+        std::fs::write(&file, format!("{line}\n{config}")).unwrap();
+        self.start_daemon().await;
+    }
+
     pub fn termic_has(&self, what: &str) -> PathBuf {
         let file = self.dir.path().join("termic").join(what);
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();

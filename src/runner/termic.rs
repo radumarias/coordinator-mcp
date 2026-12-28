@@ -13,7 +13,8 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::{mpsc, watch};
 
-use super::{AgentRunner, Found, McpAccess, PanelEnd, Place, Press, StartSpec, WaitOutcome};
+use super::{AgentRunner, Found, McpAccess, PanelEnd, Place, Press, Sandbox, StartSpec, WaitOutcome};
+use crate::git;
 use crate::model::{AgentRef, Provider};
 use crate::panel::Panel;
 use crate::store::{create_private_dir, write_private};
@@ -177,8 +178,8 @@ fn strings(args: &[&str]) -> Vec<String> {
 }
 
 /// `termic new` for this agent. The prompt goes in on standard input and the token in a file, so
-/// neither shows in the process list.
-pub fn new_args(spec: &StartSpec, tokens: &Path) -> Vec<String> {
+/// neither shows in the process list. `developer_dir` is where the sandbox finds git and other tools.
+pub fn new_args(spec: &StartSpec, token: &Path, developer_dir: Option<&Path>) -> Vec<String> {
     let mut args = strings(&["new", &spec.name, "--agent", agent_id(spec.provider), "--json", "-p", "-"]);
     if spec.beside.is_none() {
         args.push("--no-group".into());
@@ -189,21 +190,31 @@ pub fn new_args(spec: &StartSpec, tokens: &Path) -> Vec<String> {
         Place::MainCheckout => args.push("--main".into()),
     }
     // Said either way, because a project can have a default of its own.
-    args.extend(strings(&["--sandbox", if spec.sandboxed { "enforce" } else { "off" }]));
+    args.extend(strings(&["--sandbox", mode(spec.sandbox)]));
     if spec.yolo {
         args.push("--yolo".into());
     }
     if let Some(mcp) = &spec.mcp {
-        let file = token_file(tokens, &spec.name);
         match spec.provider {
             Provider::Codex => {
                 let url = toml::Value::String(mcp.url.clone());
-                let helper = toml::Value::String(format!("cat {}", shell_quote(&file.to_string_lossy())));
+                let helper = toml::Value::String(format!("cat {}", shell_quote(&token.to_string_lossy())));
                 for setting in [format!("url={url}"), format!("http_headers_helper={helper}")] {
                     args.extend(["--arg=-c".into(), format!("--arg=mcp_servers.coordinator.{setting}")]);
                 }
             }
-            _ => args.push(format!("--arg=--mcp-config={}", file.display())),
+            _ => args.push(format!("--arg=--mcp-config={}", token.display())),
+        }
+    }
+    if let Some(dir) = developer_dir {
+        let dir = dir.to_string_lossy();
+        match spec.provider {
+            Provider::Claude => args.push(format!("--arg=--settings={}", json!({"env": {"DEVELOPER_DIR": dir}}))),
+            Provider::Codex => {
+                let dir = toml::Value::String(dir.into());
+                args.extend(["--arg=-c".into(), format!("--arg=shell_environment_policy.set.DEVELOPER_DIR={dir}")]);
+            }
+            Provider::Antigravity => {}
         }
     }
     args
@@ -217,8 +228,63 @@ fn agent_id(provider: Provider) -> &'static str {
     }
 }
 
-fn token_file(tokens: &Path, name: &str) -> PathBuf {
+/// Which providers `termic agents` has enabled and installed. Termic looks for programs when it starts,
+/// so one that it misses may have been installed since, and is looked for once more.
+pub fn available_agents(answer: &Value, installed: impl Fn(&str) -> bool) -> Vec<Provider> {
+    let agents = || answer["agents"].as_array().into_iter().flatten();
+    let there = |p: &Provider| {
+        agents().any(|a| {
+            a["id"] == agent_id(*p) && a["enabled"] == true && (a["usable"] == true || installed(agent_id(*p)))
+        })
+    };
+    Provider::ALL.into_iter().filter(there).collect()
+}
+
+fn on_path(program: &str) -> bool {
+    std::env::var_os("PATH").is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join(program).is_file()))
+}
+
+fn mode(sandbox: Sandbox) -> &'static str {
+    match sandbox {
+        Sandbox::Files => "enforce-fs",
+        Sandbox::Full => "enforce",
+    }
+}
+
+/// The command line tools. Termic's sandbox lets agents read these and not Xcode, so with Xcode
+/// selected even git fails there.
+fn developer_dir() -> Option<&'static Path> {
+    let dir = Path::new("/Library/Developer/CommandLineTools");
+    dir.join("usr/bin/git").exists().then_some(dir)
+}
+
+/// Where an agent's sandbox lets it read its token. A coder can read the repository's `.git`, and
+/// nothing else of the main checkout, so a lead's token is safe from coders beside it.
+async fn token_place(spec: &StartSpec) -> Result<PathBuf> {
+    let dir = match spec.place {
+        Place::MainCheckout => {
+            let dir = spec.repo.join(".coord");
+            create_private_dir(&dir)?;
+            // Git never sees this folder, and the repository's own .gitignore stays as it is.
+            std::fs::write(dir.join(".gitignore"), "*\n")?;
+            dir
+        }
+        _ => git::common_dir(&spec.repo).await?.join("coord"),
+    };
+    Ok(dir.join(format!("{}.json", spec.name)))
+}
+
+/// Links to an agent's token, so that it is found again when the agent stops.
+fn token_link(tokens: &Path, name: &str) -> PathBuf {
     tokens.join(format!("{name}.json"))
+}
+
+/// Takes an agent's token away.
+fn remove_token(link: &Path) {
+    if let Ok(file) = std::fs::read_link(link) {
+        let _ = std::fs::remove_file(file);
+    }
+    let _ = std::fs::remove_file(link);
 }
 
 fn shell_quote(text: &str) -> String {
@@ -226,14 +292,19 @@ fn shell_quote(text: &str) -> String {
 }
 
 /// Codex reads only the headers from the file. Claude Code reads the whole server from it.
-fn write_token_file(tokens: &Path, mcp: &McpAccess, spec: &StartSpec) -> Result<()> {
+fn write_token_file(file: &Path, link: &Path, mcp: &McpAccess, spec: &StartSpec) -> Result<()> {
     let headers = json!({"Authorization": format!("Bearer {}", mcp.token)});
     let content = match spec.provider {
         Provider::Codex => headers,
         _ => json!({"mcpServers": {"coordinator": {"type": "http", "url": mcp.url, "headers": headers}}}),
     };
-    create_private_dir(tokens)?;
-    write_private(&token_file(tokens, &spec.name), content.to_string().as_bytes())
+    remove_token(link);
+    for path in [file, link] {
+        create_private_dir(path.parent().context("no folder for the token")?)?;
+    }
+    // First, or a crash in between would leave a token that nothing takes away.
+    std::os::unix::fs::symlink(file, link)?;
+    write_private(file, content.to_string().as_bytes())
 }
 
 /// The tabs of a task in which an agent's program runs.
@@ -252,10 +323,11 @@ fn agent_ref(task: &Value) -> Result<AgentRef> {
 #[async_trait]
 impl AgentRunner for TermicRunner {
     async fn start(&self, spec: &StartSpec) -> Result<AgentRef> {
+        let token = token_place(spec).await?;
         if let Some(mcp) = &spec.mcp {
-            write_token_file(&self.tokens, mcp, spec)?;
+            write_token_file(&token, &token_link(&self.tokens, &spec.name), mcp, spec)?;
         }
-        let mut args = new_args(spec, &self.tokens);
+        let mut args = new_args(spec, &token, developer_dir());
         if let Place::Existing { .. } = spec.place {
             args.extend(["--project".into(), self.project(&spec.repo).await?]);
         }
@@ -326,7 +398,7 @@ impl AgentRunner for TermicRunner {
 
     async fn stop(&self, agent: &AgentRef) -> Result<Option<AgentRef>> {
         // First, because an agent without its token can do nothing more here.
-        let _ = std::fs::remove_file(token_file(&self.tokens, &agent.name));
+        remove_token(&token_link(&self.tokens, &agent.name));
         let Some(found) = self.find(&agent.id).await? else { return Ok(None) };
         self.check(None, &strings(&["stop", &found.agent.id, "--json"]), None).await?;
         Ok(Some(found.agent))
@@ -375,8 +447,17 @@ impl AgentRunner for TermicRunner {
         if answer.code == USAGE { Ok(PanelEnd::Unsupported) } else { Err(answer.error("panel")) }
     }
 
-    async fn is_sandboxed(&self, agent: &AgentRef) -> Result<bool> {
-        Ok(!self.isolates() || self.status(&agent.id).await?["sandbox"] == "enforce")
+    async fn sees_questions(&self) -> bool {
+        // Both came to Termic with its panels. An older one doesn't know this command.
+        self.run(None, &strings(&["panel", "--help"]), None, COMMAND_LIMIT).await.is_ok_and(|a| a.code == 0)
+    }
+
+    async fn available(&self) -> Result<Vec<Provider>> {
+        Ok(available_agents(&self.check(None, &strings(&["agents", "--json"]), None).await?, on_path))
+    }
+
+    async fn is_sandboxed(&self, agent: &AgentRef, sandbox: Sandbox) -> Result<bool> {
+        Ok(!self.isolates() || self.status(&agent.id).await?["sandbox"] == mode(sandbox))
     }
 
     fn isolates(&self) -> bool {
