@@ -216,12 +216,14 @@ impl Coordinator {
     // Leads.
 
     /// Starts a lead for a repository, or finds the one that is already running.
-    pub async fn add_lead(&self, repo: PathBuf, target: Option<String>) -> Result<String> {
+    /// `accept` has the repository's git settings stand as they are now.
+    pub async fn add_lead(&self, repo: PathBuf, target: Option<String>, accept: bool) -> Result<String> {
         let _one_at_a_time = self.adding_lead.lock().await;
         let (repo, current) = git::checkout(&repo).await?;
         if let Some(target) = &target {
             ensure!(git::is_branch(&repo, target).await?, "there is no branch {target}");
         }
+        let settings = git::settings(&repo).await?;
         let known = self.store.read(|s| s.leads.iter().find(|l| l.repo == repo).cloned()).await;
         if let Some(lead) = &known {
             // Without an id, the coordinator went down while Termic opened the tab.
@@ -238,6 +240,9 @@ impl Coordinator {
                 self.change(|s| {
                     if let Some(l) = s.leads.iter_mut().find(|l| l.id == lead.id) {
                         l.agent.get_or_insert(found.agent);
+                        if accept {
+                            l.git_settings = Some(settings);
+                        }
                     }
                     if !found.open {
                         let text = "The person is back. Call status and say where things are.";
@@ -252,7 +257,16 @@ impl Coordinator {
         }
         let target =
             target.or(current).context("no branch is checked out. Name the one to merge into with --target")?;
-        let programs = git::programs(&repo).await?;
+        if let Some(before) = known.as_ref().and_then(|l| l.git_settings.as_ref()).filter(|_| !accept) {
+            let new: Vec<_> = settings.iter().filter(|s| !before.contains(s)).map(|s| format!("\n{s:?}")).collect();
+            ensure!(
+                new.is_empty(),
+                "the repository's git settings changed since its last lead was started, and an agent may have done \
+                 that:\n{}\n\nRemove what isn't yours. To accept the rest, run this again with \
+                 --accept-git-settings",
+                new.concat()
+            );
+        }
         let token = new_token();
         let (lead, busy) = self
             .store
@@ -264,7 +278,7 @@ impl Coordinator {
                     repo: repo.clone(),
                     target,
                     token_sha: token_sha(&token),
-                    programs,
+                    git_settings: Some(settings),
                     agent: None,
                 };
                 s.leads.retain(|l| l.id != lead.id);
@@ -435,7 +449,7 @@ impl Coordinator {
             // Its tab was archived. What was reviewed can't have changed.
             return Ok((t, reviewed, target));
         }
-        self.check_programs(lead, &agent.path).await?;
+        self.check_git_settings(lead, &agent.path).await?;
         let clean = git::is_clean(&agent.path).await?;
         let commit = t.merge_gate(&git::head(&agent.path).await?, clean, &target)?;
         Ok((t, commit, target))
@@ -565,7 +579,10 @@ impl Coordinator {
         let (l, f) = self.store.read(|s| anyhow::Ok((s.lead(lead)?.clone(), s.feature(feature)?.clone()))).await?;
         let trailer = format!("Coordinator-Task: {}/{task}", f.channel());
         let message = format!("Merge {task}: {}\n\n{}\n\n{trailer}", t.title, f.title);
-        self.check_programs(lead, &l.repo).await?;
+        self.check_git_settings(lead, &l.repo).await?;
+        if let Some(dir) = git::worktree_of(&l.repo, target).await?.filter(|dir| dir.exists()) {
+            self.check_git_settings(lead, &dir).await?;
+        }
         let merged = git::merge(&l.repo, target, commit, &message).await.map_err(|e| match e {
             MergeError::Dirty(dir) => anyhow::anyhow!(
                 "{} is checked out in {} with uncommitted changes. The person has to commit or stash them first",
@@ -765,7 +782,7 @@ impl Coordinator {
         ensure!(t.phase == Phase::Coding, "your work is already with the reviewers");
         let agent = t.worker.agent.context(NOT_KNOWN_YET)?;
         let lead = self.store.read(|s| s.lead(&f.lead).cloned()).await?;
-        self.check_programs(&f.lead, &agent.path).await?;
+        self.check_git_settings(&f.lead, &agent.path).await?;
         let commit = git::head(&agent.path).await?;
         ensure!(
             git::merge_base(&agent.path, &lead.target, &commit).await? != commit,

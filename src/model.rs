@@ -625,9 +625,9 @@ pub struct Lead {
     /// The branch finished work is merged into.
     pub target: String,
     pub token_sha: String,
-    /// What [`git::programs`](crate::git::programs) found before any agent was there.
-    #[serde(default)]
-    pub programs: Vec<String>,
+    /// What [`git::settings`](crate::git::settings) found before any agent was there, and what the
+    /// person accepted since. A lead from an earlier version has none.
+    pub git_settings: Option<Vec<String>>,
     pub agent: Option<AgentRef>,
 }
 

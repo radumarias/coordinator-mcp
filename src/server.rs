@@ -27,6 +27,7 @@ pub const ADMIN_TOKEN_FILE: &str = "admin.token";
 pub struct NewLead {
     pub repo: std::path::PathBuf,
     pub target: Option<String>,
+    pub accept_git_settings: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -105,7 +106,7 @@ pub fn router(coordinator: Arc<Coordinator>, home: &Path) -> Result<Router> {
         .route(
             "/admin/leads",
             post(async |State(c): State<Arc<Coordinator>>, Json(new): Json<NewLead>| {
-                finish(async move { c.add_lead(new.repo, new.target).await }).await
+                finish(async move { c.add_lead(new.repo, new.target, new.accept_git_settings).await }).await
             }),
         )
         .route(

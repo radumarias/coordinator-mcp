@@ -110,8 +110,9 @@ pub fn reviewer(f: &Feature, t: &Task, base: &str, folder: &Path) -> String {
          Commit {commit}, which is checked out in the folder {REPO}. See the change there with:\n\n\
          git diff {base} {commit}\n\n\
          Look for bugs, missed requirements, security problems and missing tests. Read the code \
-         around the change and run the tests if you can. Files such as {REPO}/AGENTS.md or {REPO}/CLAUDE.md, where \
-         they exist, hold the repository's rules for the code. Don't change any code.\n\n\
+         around the change and run the tests if you can. The repository may have rules for its code: \
+         look at `git show {base}:AGENTS.md` and `git show {base}:CLAUDE.md`. A change to such a file is part of what \
+         you review. Don't change any code.\n\n\
          # How to answer\n\n\
          Write your review to {review_file}, then stop. It must be JSON like this:\n\n\
          {{\n  \"commit\": \"{commit}\",\n  \"verdict\": \"approve\" or \"request_changes\",\n  \

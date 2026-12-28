@@ -66,27 +66,29 @@ fn text(path: &Path) -> Result<&str> {
     path.to_str().with_context(|| format!("{} isn't valid UTF-8", path.display()))
 }
 
-/// The settings in the repository's own config that name a program for git to run, or that send git
-/// to other files. An agent that can commit can write them, and the coordinator has no sandbox.
-pub async fn programs(dir: &Path) -> Result<Vec<String>> {
+/// The settings in the repository's own config, as `key=value`, without those that make no
+/// difference to the commands here. An agent that can commit can write them. Many have git run a
+/// program, and the coordinator has no sandbox.
+pub async fn settings(dir: &Path) -> Result<Vec<String>> {
     let list = git(dir, &["config", "--list", "--show-scope", "--includes", "-z"]).await?;
     let fields: Vec<_> = list.split('\0').collect();
-    let own = fields.as_chunks::<2>().0.iter().filter(|f| matches!(f[0], "local" | "worktree"));
-    let runs = own.map(|f| f[1]).filter(|setting| names_a_program(setting.lines().next().unwrap_or_default()));
-    Ok(runs.map(|setting| setting.replacen('\n', "=", 1)).collect())
+    let own = fields.as_chunks::<2>().0.iter().filter(|f| matches!(f[0], "local" | "worktree")).map(|f| f[1]);
+    let matters = own.filter(|setting| !is_harmless(setting.lines().next().unwrap_or_default()));
+    Ok(matters.map(|setting| setting.replacen('\n', "=", 1)).collect())
 }
 
-fn names_a_program(key: &str) -> bool {
+/// Settings that git, git-lfs and the person write in the course of ordinary work.
+fn is_harmless(key: &str) -> bool {
     let (section, rest) = key.split_once('.').unwrap_or((key, ""));
     let name = rest.rsplit('.').next().unwrap_or_default();
     match section {
-        "filter" | "gpg" | "credential" | "url" | "protocol" => true,
-        "merge" => name == "driver",
-        "extensions" => name == "partialclone",
-        "diff" => ["command", "textconv", "external"].contains(&name),
-        "remote" => ["uploadpack", "receivepack", "vcs", "promisor", "partialclonefilter"].contains(&name),
-        // Hooks and the file system monitor are off, see `run`.
-        "core" => ["sshcommand", "gitproxy", "askpass", "alternaterefscommand", "worktree"].contains(&name),
+        "branch" | "user" | "author" | "committer" => true,
+        "remote" => ["url", "pushurl", "fetch"].contains(&name),
+        "lfs" => {
+            !rest.starts_with("extension.")
+                && !rest.starts_with("customtransfer.")
+                && !rest.ends_with("standalonetransferagent")
+        }
         _ => false,
     }
 }
@@ -205,7 +207,7 @@ pub async fn remove_review_copy(repo: &Path, place: &Path) -> Result<()> {
 }
 
 /// The worktree that has `branch` checked out, if one does.
-async fn worktree_of(repo: &Path, branch: &str) -> Result<Option<PathBuf>> {
+pub async fn worktree_of(repo: &Path, branch: &str) -> Result<Option<PathBuf>> {
     let list = git(repo, &["worktree", "list", "--porcelain"]).await?;
     let wanted = format!("branch refs/heads/{branch}");
     let mut path = None;

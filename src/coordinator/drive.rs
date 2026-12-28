@@ -231,20 +231,27 @@ impl Coordinator {
         Ok(agent)
     }
 
-    /// Refuses to run git for a repository whose settings an agent may have changed.
-    pub(super) async fn check_programs(&self, lead: &str, dir: &Path) -> Result<()> {
-        let known = self.store.read(|s| s.lead(lead).map(|l| l.programs.clone())).await?;
-        let new: Vec<_> = git::programs(dir).await?.into_iter().filter(|p| !known.contains(p)).collect();
+    /// Refuses to go on when an agent may have changed what git does in `dir`.
+    pub(super) async fn check_git_settings(&self, lead: &str, dir: &Path) -> Result<()> {
+        let Some(known) = self.store.read(|s| s.lead(lead).map(|l| l.git_settings.clone())).await? else {
+            return Ok(());
+        };
+        let new: Vec<_> = git::settings(dir).await?.into_iter().filter(|s| !known.contains(s)).collect();
+        // Without the values, because an agent may have written them for others to read.
+        let names: Vec<_> = new.iter().map(|s| format!("{:?}", s.split('=').next().unwrap_or_default())).collect();
         ensure!(
-            new.is_empty(),
-            "git isn't used here, because the repository's own git settings name programs that weren't there when \
-             the lead was started: {}. Remove them. A person who wants them archives the lead and starts a new one",
-            new.join(", ")
+            names.is_empty(),
+            "the repository's git settings changed since the lead was started: {}. An agent takes back what it \
+             changed itself, and nothing else. The person can look at the rest, and accept it with `coord lead \
+             --accept-git-settings`",
+            names.join(", ")
         );
         Ok(())
     }
 
     async fn coder_spec(&self, name: String, f: &Feature, t: &Task, lead: &Lead) -> Result<StartSpec> {
+        // Termic makes the worktree outside the sandbox.
+        self.check_git_settings(&lead.id, &lead.repo).await?;
         let token = new_token();
         let sha = token_sha(&token);
         self.store
@@ -275,7 +282,7 @@ impl Coordinator {
         provider: Provider,
     ) -> Result<StartSpec> {
         self.check_isolation()?;
-        self.check_programs(&lead.id, &lead.repo).await?;
+        self.check_git_settings(&lead.id, &lead.repo).await?;
         let round = t.round().context("no round is open")?;
         let commit = &round.commit;
         let base = git::merge_base(&lead.repo, &round.target, commit).await?;
@@ -311,8 +318,14 @@ impl Coordinator {
             let outcome = self.runner.wait(&agent.id, Duration::from_secs(timing.wait_secs)).await;
             if matches!(outcome, Ok(WaitOutcome::Running)) || began.elapsed() > WORKED {
                 idle_since = Instant::now();
-                // After a question at its start it may only have taken the answer.
-                if outcome.is_ok() && worker.unbegun() && worker.watch.attention.as_deref() != Some(ASKS) {
+                let began = match worker.watch.attention.as_deref() {
+                    // It may only have taken the answer.
+                    Some(ASKS) => false,
+                    // Termic may have been slow to say that it is idle.
+                    Some(UNSEEN) => matches!(outcome, Ok(WaitOutcome::Running)),
+                    _ => outcome.is_ok(),
+                };
+                if began && worker.unbegun() {
                     self.change(|s| {
                         seat.find_mut(s).into_iter().for_each(|w| w.prompt = None);
                         Ok(())
@@ -592,7 +605,7 @@ impl Coordinator {
         } else if let Some(coder) = &stopped
             && coder.path.exists()
         {
-            if let Err(e) = self.check_programs(lead, &coder.path).await {
+            if let Err(e) = self.check_git_settings(lead, &coder.path).await {
                 return Ok(PutAway::Kept(coder.path.clone(), format!("{e:#}")));
             }
             if !(git::is_clean(&coder.path).await? && git::is_on_a_branch(&coder.path).await?) {

@@ -54,7 +54,7 @@ Nothing is pushed.
 | Command | What it does |
 | --- | --- |
 | `coord serve` | Runs the coordinator, and Board if it isn't running. It never opens Termic by itself |
-| `coord lead [--repo PATH] [--target BRANCH]` | Opens a lead for a repository, or tells you where it is |
+| `coord lead [--repo PATH] [--target BRANCH] [--accept-git-settings]` | Opens a lead for a repository, or tells you where it is |
 | `coord trust` | Trusts the folder of the reviews in Claude Code, once |
 | `coord status` | Shows what runs and what waits for you |
 | `coord approve N`, `coord reject N` | Answers a question outside the chat |
@@ -108,7 +108,7 @@ It isn't a wall against a hostile agent on your own account.
 - All agents run in Termic's sandbox, and because of that, without asking you for permission at each step.
 - For the lead and the coders the sandbox covers files, not the network. They can write to their own worktree and to the repository's `.git`, not to the rest of your checkout, other worktrees or `~/.coord`. The lead works in your checkout itself.
 - They need `.git` to commit, so one that set out to could move your branches, change the hooks and settings there that your own git commands run, or read another coder's token. Protect your main branch on GitHub if that matters.
-- The coordinator itself runs git outside the sandbox. It refuses to when the repository's git settings name a program that wasn't there when the lead was started. To change such a setting yourself, archive the lead and start a new one.
+- The coordinator itself runs git outside the sandbox. It refuses to when the repository's git settings changed since the lead was started, until you accept them with `coord lead --accept-git-settings`. A coder that changes them in the instant between that look and the git command gets past it, and so does one that changes a script in its worktree which your own settings already run.
 - The lead can read its own token. One that set out to could answer the approval form with it, instead of you. The buttons in the panel and `coord approve` are out of its reach.
 - For the reviewers it covers the network too.
 - A sandboxed reviewer works in a small repository of its own, with the commit and the last 50 before the branch. It can't change your repository, and it can't read the other reviewers' folders or the rest of `~/.coord`. Files in Git LFS are only pointers there. A Claude reviewer may be able to read Claude Code's own history in `~/.claude`.

@@ -288,36 +288,42 @@ async fn a_reviewer_is_taken_off_the_list_when_a_link_leads_to_its_folder() {
 }
 
 #[tokio::test]
-async fn programs_that_the_repository_has_git_run_are_listed() {
+async fn settings_that_can_change_what_git_does_are_listed() {
     let dir = tempfile::tempdir().unwrap();
     let repo = repo(dir.path());
-    let before = git::programs(&repo).await.unwrap();
-    git(&repo, &["config", "user.nickname", "u"]);
-    git(&repo, &["config", "branch.main.remote", "origin"]);
-    assert_eq!(git::programs(&repo).await.unwrap(), before, "these run nothing");
+    let before = git::settings(&repo).await.unwrap();
+    let harmless = [
+        ("user.name", "u"),
+        ("branch.main.remote", "origin"),
+        ("remote.a.b.url", "git@example.com:a/b"),
+        ("lfs.repositoryformatversion", "0"),
+        ("lfs.https://example.com/a.git/info/lfs.access", "basic"),
+    ];
+    for (key, value) in harmless {
+        git(&repo, &["config", key, value]);
+        assert_eq!(git::settings(&repo).await.unwrap(), before, "{key}");
+    }
     let elsewhere = dir.path().join("more");
     std::fs::write(&elsewhere, "[merge \"m\"]\n driver = run me\n").unwrap();
     let settings = [
         ("filter.x.y.clean", "a\nb"),
-        ("filter.x.smudge", "s"),
-        ("gpg.program", "g"),
         ("gpg.ssh.defaultKeyCommand", "k"),
+        ("gc.recentObjectsHook", "h"),
+        ("hook.h.command", "h"),
         ("core.sshCommand", "c"),
-        ("core.worktree", ".."),
         ("remote.r.uploadpack", "u"),
-        ("diff.d.textconv", "t"),
+        ("lfs.extension.e.clean", "e"),
+        ("lfs.customtransfer.t.path", "p"),
+        ("lfs.standalonetransferagent", "t"),
         ("include.path", elsewhere.to_str().unwrap()),
     ];
     for (key, value) in settings {
-        let known = git::programs(&repo).await.unwrap();
+        let known = git::settings(&repo).await.unwrap();
         git(&repo, &["config", key, value]);
-        let now = git::programs(&repo).await.unwrap();
-        assert_eq!(now.iter().filter(|p| !known.contains(p)).count(), 1, "{key}: {now:?}");
-        // Git would look for this one there from now on.
-        if key == "core.worktree" {
-            git(&repo, &["config", "--unset", key]);
-        }
+        let now = git::settings(&repo).await.unwrap();
+        assert!(now.iter().any(|s| !known.contains(s)), "{key}: {now:?}");
     }
+    assert!(git::settings(&repo).await.unwrap().iter().any(|s| s.starts_with("merge.m.driver=")));
 }
 
 #[tokio::test]

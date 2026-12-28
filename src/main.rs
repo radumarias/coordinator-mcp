@@ -40,6 +40,9 @@ enum Cmd {
         /// The branch finished work is merged into. Without it, the one that is checked out.
         #[arg(long)]
         target: Option<String>,
+        /// Go on with the repository's git settings as they are now, though they changed since the last lead.
+        #[arg(long)]
+        accept_git_settings: bool,
     },
     /// Trust the folder of the reviews in Claude Code, so that it asks once and not at every review.
     Trust,
@@ -59,10 +62,10 @@ async fn main() -> Result<()> {
     let config = Config::load(&home)?;
     match Cli::parse().command {
         Cmd::Serve => serve(home, config).await,
-        Cmd::Lead { repo, target } => {
+        Cmd::Lead { repo, target, accept_git_settings } => {
             let repo = repo.canonicalize().with_context(|| format!("there is no folder {}", repo.display()))?;
             let api = Api::new(&home, &config)?;
-            println!("{}", api.post("leads", &NewLead { repo, target }).await?);
+            println!("{}", api.post("leads", &NewLead { repo, target, accept_git_settings }).await?);
             Ok(())
         }
         Cmd::Trust => trust(&home).await,
