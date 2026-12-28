@@ -293,7 +293,9 @@ async fn settings_that_can_change_what_git_does_are_listed() {
     let repo = repo(dir.path());
     let before = git::settings(&repo).await.unwrap();
     let harmless = [
-        ("user.name", "u"),
+        ("submodule.s.url", "git@example.com:s"),
+        ("submodule.s.active", "true"),
+        ("remote.origin.gh-resolved", "base"),
         ("branch.main.remote", "origin"),
         ("remote.a.b.url", "git@example.com:a/b"),
         ("lfs.repositoryformatversion", "0"),
@@ -307,6 +309,9 @@ async fn settings_that_can_change_what_git_does_are_listed() {
     std::fs::write(&elsewhere, "[merge \"m\"]\n driver = run me\n").unwrap();
     let settings = [
         ("filter.x.y.clean", "a\nb"),
+        // Merges are made in this name.
+        ("user.name", "someone else"),
+        ("submodule.s.update", "!run"),
         ("gpg.ssh.defaultKeyCommand", "k"),
         ("gc.recentObjectsHook", "h"),
         ("hook.h.command", "h"),
@@ -324,6 +329,18 @@ async fn settings_that_can_change_what_git_does_are_listed() {
         assert!(now.iter().any(|s| !known.contains(s)), "{key}: {now:?}");
     }
     assert!(git::settings(&repo).await.unwrap().iter().any(|s| s.starts_with("merge.m.driver=")));
+
+    // Git runs these when a worktree is made. Others only when somebody commits or pushes.
+    let known = git::settings(&repo).await.unwrap();
+    let hooks = repo.join(".git/hooks");
+    std::fs::create_dir_all(&hooks).unwrap();
+    std::fs::write(hooks.join("pre-push"), "x").unwrap();
+    assert_eq!(git::settings(&repo).await.unwrap(), known);
+    std::fs::write(hooks.join("post-checkout"), "x").unwrap();
+    let one = git::settings(&repo).await.unwrap();
+    std::fs::write(hooks.join("post-checkout"), "y").unwrap();
+    let other = git::settings(&repo).await.unwrap();
+    assert!(known.len() < one.len() && one != other, "{other:?}");
 }
 
 #[tokio::test]

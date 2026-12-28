@@ -237,13 +237,19 @@ impl Coordinator {
             return Ok(());
         };
         let new: Vec<_> = git::settings(dir).await?.into_iter().filter(|s| !known.contains(s)).collect();
-        // Without the values, because an agent may have written them for others to read.
-        let names: Vec<_> = new.iter().map(|s| format!("{:?}", s.split('=').next().unwrap_or_default())).collect();
+        // An agent may have written the rest for others to read.
+        let short = |setting: &String| {
+            let key = setting.split(['=', '\n']).next().unwrap_or_default();
+            let word = |part: Option<&str>| -> String {
+                part.into_iter().flat_map(str::chars).take_while(|c| c.is_alphanumeric() || *c == '-').collect()
+            };
+            format!("{}.*.{}", word(key.split('.').next()), word(key.rsplit('.').next()))
+        };
+        let names: Vec<_> = new.iter().map(short).collect();
         ensure!(
             names.is_empty(),
             "the repository's git settings changed since the lead was started: {}. An agent takes back what it \
-             changed itself, and nothing else. The person can look at the rest, and accept it with `coord lead \
-             --accept-git-settings`",
+             changed itself, and nothing else. The person sees the rest with `coord lead`, and can accept it there",
             names.join(", ")
         );
         Ok(())

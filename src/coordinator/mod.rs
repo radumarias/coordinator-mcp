@@ -223,8 +223,25 @@ impl Coordinator {
         if let Some(target) = &target {
             ensure!(git::is_branch(&repo, target).await?, "there is no branch {target}");
         }
-        let settings = git::settings(&repo).await?;
         let known = self.store.read(|s| s.leads.iter().find(|l| l.repo == repo).cloned()).await;
+        let into = target.as_ref().or(known.as_ref().map(|l| &l.target)).or(current.as_ref());
+        let mut settings = git::settings(&repo).await?;
+        if let Some(into) = into
+            && let Some(dir) = git::worktree_of(&repo, into).await?.filter(|dir| dir.exists())
+        {
+            settings.extend(git::settings(&dir).await?);
+        }
+        let before = known.as_ref().and_then(|l| l.git_settings.as_ref());
+        let new: Vec<_> = settings.iter().filter(|s| before.is_some_and(|b| !b.contains(s))).collect();
+        let new: String = new.into_iter().map(|s| format!("\n{s:?}")).collect();
+        let news = match (new.is_empty(), accept) {
+            (true, _) => String::new(),
+            (_, true) => format!("\n\nThese git settings are accepted:\n{new}"),
+            (_, false) => format!(
+                "\n\nThe repository's git settings changed since the lead was started, and an agent may have done \
+                 that:\n{new}\n\nRemove what isn't yours. To accept the rest, add --accept-git-settings."
+            ),
+        };
         if let Some(lead) = &known {
             // Without an id, the coordinator went down while Termic opened the tab.
             let agent = lead.agent.as_ref().map_or_else(|| lead_tab(lead), |a| a.id.clone());
@@ -252,21 +269,12 @@ impl Coordinator {
                 })
                 .await?;
                 let how = if found.open { "is already running" } else { "is coming back" };
-                return Ok(format!("The lead for this repository {how}, in the Termic tab {tab}."));
+                return Ok(format!("The lead for this repository {how}, in the Termic tab {tab}.{news}"));
             }
         }
         let target =
             target.or(current).context("no branch is checked out. Name the one to merge into with --target")?;
-        if let Some(before) = known.as_ref().and_then(|l| l.git_settings.as_ref()).filter(|_| !accept) {
-            let new: Vec<_> = settings.iter().filter(|s| !before.contains(s)).map(|s| format!("\n{s:?}")).collect();
-            ensure!(
-                new.is_empty(),
-                "the repository's git settings changed since its last lead was started, and an agent may have done \
-                 that:\n{}\n\nRemove what isn't yours. To accept the rest, run this again with \
-                 --accept-git-settings",
-                new.concat()
-            );
-        }
+        ensure!(accept || new.is_empty(), "no new lead is started.{news}");
         let token = new_token();
         let (lead, busy) = self
             .store
@@ -314,7 +322,7 @@ impl Coordinator {
             Ok(())
         })
         .await?;
-        Ok(format!("The lead is running in the Termic tab {name}. It merges into {}.", lead.target))
+        Ok(format!("The lead is running in the Termic tab {name}. It merges into {}.{news}", lead.target))
     }
 
     // The plan.

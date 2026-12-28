@@ -5,6 +5,7 @@ use std::process::{Output, Stdio};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
+use sha2::{Digest, Sha256};
 use tokio::process::Command;
 
 /// How many commits before the reviewed ones a reviewer can look back on.
@@ -68,13 +69,21 @@ fn text(path: &Path) -> Result<&str> {
 
 /// The settings in the repository's own config, as `key=value`, without those that make no
 /// difference to the commands here. An agent that can commit can write them. Many have git run a
-/// program, and the coordinator has no sandbox.
+/// program, and the coordinator has no sandbox. The hooks that git runs for a new worktree are listed
+/// too, because Termic makes one outside the sandbox.
 pub async fn settings(dir: &Path) -> Result<Vec<String>> {
     let list = git(dir, &["config", "--list", "--show-scope", "--includes", "-z"]).await?;
     let fields: Vec<_> = list.split('\0').collect();
     let own = fields.as_chunks::<2>().0.iter().filter(|f| matches!(f[0], "local" | "worktree")).map(|f| f[1]);
     let matters = own.filter(|setting| !is_harmless(setting.lines().next().unwrap_or_default()));
-    Ok(matters.map(|setting| setting.replacen('\n', "=", 1)).collect())
+    let mut all: Vec<_> = matters.map(|setting| setting.replacen('\n', "=", 1)).collect();
+    let hooks = common_dir(dir).await?.join("hooks");
+    for name in ["post-checkout", "post-index-change", "reference-transaction"] {
+        if let Ok(hook) = std::fs::read(hooks.join(name)) {
+            all.push(format!("hooks.{name}={:x}", Sha256::digest(hook)));
+        }
+    }
+    Ok(all)
 }
 
 /// Settings that git, git-lfs and the person write in the course of ordinary work.
@@ -82,8 +91,9 @@ fn is_harmless(key: &str) -> bool {
     let (section, rest) = key.split_once('.').unwrap_or((key, ""));
     let name = rest.rsplit('.').next().unwrap_or_default();
     match section {
-        "branch" | "user" | "author" | "committer" => true,
-        "remote" => ["url", "pushurl", "fetch"].contains(&name),
+        "branch" => true,
+        "remote" => ["url", "pushurl", "fetch", "gh-resolved"].contains(&name),
+        "submodule" => ["url", "active"].contains(&name),
         "lfs" => {
             !rest.starts_with("extension.")
                 && !rest.starts_with("customtransfer.")

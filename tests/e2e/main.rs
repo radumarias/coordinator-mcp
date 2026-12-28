@@ -1361,7 +1361,7 @@ async fn a_program_that_a_coder_put_in_the_git_settings_never_runs() {
     std::fs::write(agent.path().join("a.rs"), "2").unwrap();
 
     let refused = coder.call("report", json!({"status": "done", "summary": "s"})).await.unwrap_err().to_string();
-    assert!(refused.contains("filter.x.clean") && !refused.contains("Approved"), "{refused}");
+    assert!(refused.contains("filter.*.clean") && !refused.contains("Approved"), "{refused}");
     // Its folder is kept, because a look at it would run the program too.
     lead.call("cancel_plan", json!({"feature": f})).await.unwrap();
     w.agent("coord-lead").await.told("still").await;
@@ -1381,7 +1381,8 @@ async fn only_the_person_accepts_new_git_settings() {
     assert!(coder.call("report", done.clone()).await.is_err());
 
     // Neither a look at the lead nor a new one takes them over unasked.
-    assert!(w.coord(&["lead", "--repo", w.repo.to_str().unwrap()]).status.success());
+    let found = w.coord(&["lead", "--repo", w.repo.to_str().unwrap()]);
+    assert!(String::from_utf8_lossy(&found.stdout).contains("filter.x.clean=cat"));
     assert!(coder.call("report", done.clone()).await.is_err());
     w.agent("coord-lead").await.is_archived();
     let refused = w.coord(&["lead", "--repo", w.repo.to_str().unwrap()]);
@@ -1407,8 +1408,11 @@ async fn git_settings_of_the_worktree_that_is_merged_into_count_too() {
     std::fs::write(w.repo.join(".git/worktrees/other/config.worktree"), "[filter \"x\"]\n clean = cat\n").unwrap();
     git(&w.repo, &["config", "extensions.worktreeConfig", "true"]);
     let refused = lead.call("merge", json!({"feature": f, "task": "api"})).await.unwrap_err().to_string();
-    assert!(refused.contains("worktreeconfig") || refused.contains("filter.x.clean"), "{refused}");
+    assert!(refused.contains("worktreeconfig"), "{refused}");
     assert!(!w.main_has("a.rs"));
+    let accepted = w.coord_says(&["lead", "--accept-git-settings", "--repo", w.repo.to_str().unwrap()]);
+    assert!(accepted.contains("filter.x.clean=cat"), "{accepted}");
+    lead.call("merge", json!({"feature": f, "task": "api"})).await.unwrap();
 }
 
 #[tokio::test]
