@@ -59,7 +59,7 @@ Nothing is pushed.
 | `coord status` | Shows what runs and what waits for you |
 | `coord approve N`, `coord reject N` | Answers a question outside the chat |
 
-The program asks for your approval in the lead's chat, as a form that the lead can't fill in.
+The program asks for your approval in the lead's chat, as a form that is for you and not for the lead.
 If the chat can't show it, use `coord approve`.
 
 ### The panel
@@ -72,7 +72,7 @@ A review shows only as "In, hidden" until all are in. Then you can read them the
 Panels aren't in a Termic release yet. They are on the `coordinator-panel` branch of [this fork](https://github.com/radumarias/termic/tree/coordinator-panel).
 With any other Termic everything works the same, without the tab, except for one thing.
 That Termic doesn't say when an agent asks something before it has begun, such as whether you trust a folder.
-The coordinator then types nothing into that agent. It tells you, and waits until you have answered in the agent's tab.
+The coordinator then types nothing into that agent, and tells you. Answer in the agent's tab, and then cancel the plan and start it again.
 
 To read the discussions yourself, open <http://127.0.0.1:4100> while `coord serve` runs.
 
@@ -107,11 +107,13 @@ It isn't a wall against a hostile agent on your own account.
 
 - All agents run in Termic's sandbox, and because of that, without asking you for permission at each step.
 - For the lead and the coders the sandbox covers files, not the network. They can write to their own worktree and to the repository's `.git`, not to the rest of your checkout, other worktrees or `~/.coord`. The lead works in your checkout itself.
-- They need `.git` to commit, so one that set out to could move your branches, or read another coder's token there. Protect your main branch on GitHub if that matters.
+- They need `.git` to commit, so one that set out to could move your branches, change the hooks and settings there that your own git commands run, or read another coder's token. Protect your main branch on GitHub if that matters.
+- The coordinator itself runs git outside the sandbox. It refuses to when the repository's git settings name a program that wasn't there when the lead was started. To change such a setting yourself, archive the lead and start a new one.
+- The lead can read its own token. One that set out to could answer the approval form with it, instead of you. The buttons in the panel and `coord approve` are out of its reach.
 - For the reviewers it covers the network too.
 - A sandboxed reviewer works in a small repository of its own, with the commit and the last 50 before the branch. It can't change your repository, and it can't read the other reviewers' folders or the rest of `~/.coord`. Files in Git LFS are only pointers there. A Claude reviewer may be able to read Claude Code's own history in `~/.claude`.
 - Don't restart a reviewer by hand when its tab was closed or its program ended. Termic would work out its sandbox again, from a folder the reviewer could have changed. The coordinator starts another reviewer instead.
-- Termic's sandbox leaves some of your own files writable to agents, such as `~/.gitconfig` and `~/.zshrc`.
+- Termic's sandbox leaves some of your own files writable to agents, such as `~/.gitconfig` and `~/.zshrc`. Programs named there run outside the sandbox, the next time you or the coordinator use git or you open a terminal.
 - A project's archive script finds a reviewer's folder already gone, because Termic runs that script outside the sandbox.
 - Merges run none of the repository's git hooks.
 - While a tab asks you something, the coordinator types nothing into it. If a prompt opens in the instant between that look and the typing, the message can still answer it. For the coordinator's own questions, the first choice is therefore to reject.

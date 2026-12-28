@@ -87,6 +87,11 @@ impl Worker {
     pub fn reviewer() -> Worker {
         Worker { suffix: format!("-{}", new_uid()), ..Worker::default() }
     }
+
+    /// Whether it hasn't been seen at work yet.
+    pub fn unbegun(&self) -> bool {
+        self.prompt.is_some()
+    }
 }
 
 pub fn new_uid() -> String {
@@ -620,6 +625,9 @@ pub struct Lead {
     /// The branch finished work is merged into.
     pub target: String,
     pub token_sha: String,
+    /// What [`git::programs`](crate::git::programs) found before any agent was there.
+    #[serde(default)]
+    pub programs: Vec<String>,
     pub agent: Option<AgentRef>,
 }
 

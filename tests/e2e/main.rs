@@ -987,18 +987,19 @@ async fn a_reviewer_leaves_nothing_for_the_archive_script() {
 #[tokio::test]
 async fn a_second_signal_does_not_wait_for_a_merge_that_hangs() {
     let mut w = World::new().await;
+    // It asks for a passphrase that nobody types.
+    let asks = w.dir.path().join("asks");
+    let sign = support::script(w.dir.path().join("sign"), &format!("touch '{}'\nsleep 15", asks.display()));
+    for (key, value) in [("gpg.format", "openpgp"), ("gpg.program", &sign)] {
+        git(&w.repo, &["config", key, value]);
+    }
     let lead = w.lead(Person::Approves, Protocol::Current).await;
     let f = w.started(&lead, &[("api", &[])]).await;
     let (agent, coder) = w.coder("f1-api").await;
     let c = w.finish(&agent, &coder, "a.rs", "1").await;
     w.all_approve("f1-api", 1, &c, &[]).await;
     w.reviews(&lead, &f, "api").await;
-    // It asks for a passphrase that nobody types.
-    let asks = w.dir.path().join("asks");
-    let sign = support::script(w.dir.path().join("sign"), &format!("touch '{}'\nsleep 15", asks.display()));
-    for (key, value) in [("gpg.format", "openpgp"), ("gpg.program", &sign), ("commit.gpgsign", "true")] {
-        git(&w.repo, &["config", key, value]);
-    }
+    git(&w.repo, &["config", "commit.gpgsign", "true"]);
     let merge = tokio::spawn(async move { lead.call("merge", json!({"feature": f, "task": "api"})).await });
     eventually("the merge to be signed", async || asks.exists().then_some(())).await;
     w.signal("-TERM");
@@ -1342,4 +1343,68 @@ async fn only_agents_that_are_there_get_work_when_the_person_says_so() {
     std::fs::write(w.termic_has("missing-agents"), "claude codex agy").unwrap();
     let plan = json!({"title": "T", "request": "r", "tasks": [{"key": "b", "title": "B", "instructions": "i"}]});
     assert!(lead.call("draft_plan", plan).await.is_err());
+}
+
+#[tokio::test]
+async fn a_program_that_a_coder_put_in_the_git_settings_never_runs() {
+    let w = World::new().await;
+    // One from before any agent was there is the person's.
+    git(&w.repo, &["config", "filter.mine.clean", "cat"]);
+    let lead = w.lead(Person::Approves, Protocol::Current).await;
+    let f = w.started(&lead, &[("api", &[])]).await;
+    let (agent, coder) = w.coder("f1-api").await;
+    commit(&agent.path(), "a.rs", "1");
+    let ran = w.home().join("ran");
+    git(&w.repo, &["config", "filter.x.clean", &format!("touch '{}'; cat", ran.display())]);
+    std::fs::write(w.repo.join(".git/info/attributes"), "*.rs filter=x\n").unwrap();
+    std::fs::write(agent.path().join("a.rs"), "2").unwrap();
+
+    let refused = coder.call("report", json!({"status": "done", "summary": "s"})).await.unwrap_err().to_string();
+    assert!(refused.contains("filter.x.clean"), "{refused}");
+    // Its folder is kept, because a look at it would run the program too.
+    lead.call("cancel_plan", json!({"feature": f})).await.unwrap();
+    w.agent("coord-lead").await.told("still").await;
+    assert!(!ran.exists());
+    assert!(agent.path().exists());
+}
+
+#[tokio::test]
+async fn a_reviewer_that_fails_again_and_again_is_told_once() {
+    let w = World::new().await;
+    let lead = w.lead(Person::Approves, Protocol::Current).await;
+    w.started(&lead, &[("api", &[])]).await;
+    let (agent, coder) = w.coder("f1-api").await;
+    w.termic_has("programs-are-missing");
+    w.finish(&agent, &coder, "a.rs", "1").await;
+    let lead = w.agent("coord-lead").await;
+    eventually("a third Codex reviewer", async || {
+        let reviews = &w.saved()["features"][0]["tasks"][0]["rounds"][0]["reviews"];
+        let codex = reviews.as_array()?.iter().find(|r| r["provider"] == "codex")?;
+        (codex["worker"]["replaced"].as_u64()? >= 2).then_some(())
+    })
+    .await;
+    lead.told("Codex reviewer").await;
+    assert_eq!(lead.inbox().iter().filter(|m| m.contains("Codex reviewer")).count(), 1, "{:?}", lead.inbox());
+}
+
+#[tokio::test]
+async fn a_second_reviewer_hears_what_is_wrong_with_its_review() {
+    let w = World::new().await;
+    let lead = w.lead(Person::Approves, Protocol::Current).await;
+    w.started(&lead, &[("api", &[])]).await;
+    let (agent, coder) = w.coder("f1-api").await;
+    let missing = w.termic_has("programs-are-missing");
+    let c = w.finish(&agent, &coder, "a.rs", "1").await;
+    w.agent("coord-lead").await.told("Codex reviewer").await;
+    std::fs::remove_file(missing).unwrap();
+    let second = eventually("a Codex reviewer that works", async || {
+        w.agents().into_iter().find(|a| a.name().contains("codex") && a.works())
+    })
+    .await;
+    // Longer than one wait, so it has begun.
+    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+    second.write("REVIEW.json", &json!({"commit": c, "verdict": "maybe"}).to_string());
+    second.stops();
+    let told = second.told("REVIEW.json").await;
+    assert!(!told.contains("What was asked for"), "{told}");
 }

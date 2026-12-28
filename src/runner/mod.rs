@@ -15,7 +15,7 @@ use crate::model::{AgentRef, Provider};
 use crate::panel::Panel;
 
 /// Where an agent works.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Place {
     /// A new worktree on a new branch, cut from `base`.
     NewWorktree { base: String },

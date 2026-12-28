@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
 use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use tokio::process::Command;
 
 /// How many commits before the reviewed ones a reviewer can look back on.
@@ -66,6 +66,31 @@ fn text(path: &Path) -> Result<&str> {
     path.to_str().with_context(|| format!("{} isn't valid UTF-8", path.display()))
 }
 
+/// The settings in the repository's own config that name a program for git to run, or that send git
+/// to other files. An agent that can commit can write them, and the coordinator has no sandbox.
+pub async fn programs(dir: &Path) -> Result<Vec<String>> {
+    let list = git(dir, &["config", "--list", "--show-scope", "--includes", "-z"]).await?;
+    let fields: Vec<_> = list.split('\0').collect();
+    let own = fields.as_chunks::<2>().0.iter().filter(|f| matches!(f[0], "local" | "worktree"));
+    let runs = own.map(|f| f[1]).filter(|setting| names_a_program(setting.lines().next().unwrap_or_default()));
+    Ok(runs.map(|setting| setting.replacen('\n', "=", 1)).collect())
+}
+
+fn names_a_program(key: &str) -> bool {
+    let (section, rest) = key.split_once('.').unwrap_or((key, ""));
+    let name = rest.rsplit('.').next().unwrap_or_default();
+    match section {
+        "filter" | "gpg" | "credential" | "url" | "protocol" => true,
+        "merge" => name == "driver",
+        "extensions" => name == "partialclone",
+        "diff" => ["command", "textconv", "external"].contains(&name),
+        "remote" => ["uploadpack", "receivepack", "vcs", "promisor", "partialclonefilter"].contains(&name),
+        // Hooks and the file system monitor are off, see `run`.
+        "core" => ["sshcommand", "gitproxy", "askpass", "alternaterefscommand", "worktree"].contains(&name),
+        _ => false,
+    }
+}
+
 pub async fn head(dir: &Path) -> Result<String> {
     git(dir, &["rev-parse", "HEAD"]).await
 }
@@ -89,7 +114,12 @@ pub async fn checkout(dir: &Path) -> Result<(PathBuf, Option<String>)> {
     let dirs = git(dir, &["rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir"]).await;
     let dirs = dirs.context("not a git repository")?;
     let main = if dirs.lines().next() == dirs.lines().last() {
-        git(dir, &["rev-parse", "--show-toplevel"]).await?
+        let main = git(dir, &["rev-parse", "--show-toplevel"]).await?;
+        ensure!(
+            dir.canonicalize()?.starts_with(&main),
+            "this repository's git settings say that its files are in {main}"
+        );
+        main
     } else {
         let list = git(dir, &["worktree", "list", "--porcelain"]).await?;
         list.lines().next().and_then(|l| l.strip_prefix("worktree ")).context("no worktree")?.to_string()

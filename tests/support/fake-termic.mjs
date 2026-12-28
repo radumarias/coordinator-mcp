@@ -74,6 +74,9 @@ if (verb === "new") {
   state(id, starts.find(([file]) => existsSync(join(root, file)))?.[1] ?? "working");
   save(task);
   console.log(JSON.stringify({ task: summary(task) }));
+} else if (verb === "send" && flags["--help"]) {
+  const old = ["no-panel", "types-into-menus"].some((file) => existsSync(join(root, file)));
+  console.log(old ? "Prompt a task's agent." : "Prompt a task's agent. A menu on the agent's screen is not typed into.");
 } else if (verb === "send") {
   const t = find(words[0]);
   if (isOff(workState(t)) && !flags["--resume"]) fail(1, "no agent is running");

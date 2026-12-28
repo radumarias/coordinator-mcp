@@ -178,7 +178,7 @@ fn progress(f: &Feature, t: &Task) -> Item {
                 n => format!("{n} blocking findings"),
             };
             let reviews = t.unsealed_reviews().unwrap_or_default();
-            let reviews: String = reviews.iter().map(|r| format!("\n\n{}", prompts::board_review(r))).collect();
+            let reviews: String = reviews.iter().map(|r| format!("\n\n{}", prompts::review_text(r))).collect();
             format!("All reviews are in: {found}. The lead decides what is next.{reviews}")
         }
         Phase::Merged => merged(t),

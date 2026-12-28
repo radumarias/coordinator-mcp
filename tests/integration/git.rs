@@ -286,3 +286,46 @@ async fn a_reviewer_is_taken_off_the_list_when_a_link_leads_to_its_folder() {
     git::remove_review_copy(&repo, &place).await.unwrap();
     assert_eq!(git(&repo, &["worktree", "list"]).lines().count(), 1);
 }
+
+#[tokio::test]
+async fn programs_that_the_repository_has_git_run_are_listed() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = repo(dir.path());
+    let before = git::programs(&repo).await.unwrap();
+    git(&repo, &["config", "user.nickname", "u"]);
+    git(&repo, &["config", "branch.main.remote", "origin"]);
+    assert_eq!(git::programs(&repo).await.unwrap(), before, "these run nothing");
+    let elsewhere = dir.path().join("more");
+    std::fs::write(&elsewhere, "[merge \"m\"]\n driver = run me\n").unwrap();
+    let settings = [
+        ("filter.x.y.clean", "a\nb"),
+        ("filter.x.smudge", "s"),
+        ("gpg.program", "g"),
+        ("gpg.ssh.defaultKeyCommand", "k"),
+        ("core.sshCommand", "c"),
+        ("core.worktree", ".."),
+        ("remote.r.uploadpack", "u"),
+        ("diff.d.textconv", "t"),
+        ("include.path", elsewhere.to_str().unwrap()),
+    ];
+    for (key, value) in settings {
+        let known = git::programs(&repo).await.unwrap();
+        git(&repo, &["config", key, value]);
+        let now = git::programs(&repo).await.unwrap();
+        assert_eq!(now.iter().filter(|p| !known.contains(p)).count(), 1, "{key}: {now:?}");
+        // Git would look for this one there from now on.
+        if key == "core.worktree" {
+            git(&repo, &["config", "--unset", key]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_checkout_that_git_was_told_is_elsewhere_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = repo(dir.path());
+    let other = dir.path().join("other");
+    std::fs::create_dir(&other).unwrap();
+    git(&repo, &["config", "core.worktree", other.to_str().unwrap()]);
+    assert!(git::checkout(&repo).await.is_err());
+}

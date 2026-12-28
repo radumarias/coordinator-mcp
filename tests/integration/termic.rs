@@ -221,6 +221,11 @@ async fn the_token_of_a_lead_is_out_of_git_and_out_of_reach_for_coders() {
 #[tokio::test]
 async fn only_a_newer_termic_sees_what_an_agent_asks_at_its_start() {
     let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("termic")).unwrap();
+    // One with panels, from before it looked at the screen.
+    std::fs::write(dir.path().join("termic/types-into-menus"), "").unwrap();
+    assert!(!runner(dir.path()).sees_questions().await);
+    std::fs::remove_file(dir.path().join("termic/types-into-menus")).unwrap();
     assert!(runner(dir.path()).sees_questions().await);
     std::fs::write(dir.path().join("termic/no-panel"), "").unwrap();
     assert!(!runner(dir.path()).sees_questions().await);
@@ -233,4 +238,31 @@ async fn termic_says_which_agents_are_there() {
     assert_eq!(r.available().await.unwrap(), Provider::ALL);
     std::fs::write(dir.path().join("termic/missing-agents"), "codex").unwrap();
     assert_eq!(r.available().await.unwrap(), [Provider::Claude, Provider::Antigravity]);
+}
+
+#[tokio::test]
+async fn a_token_is_not_written_through_a_link() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = repo(dir.path());
+    let r = runner(dir.path());
+    let mcp = || Some(McpAccess { url: "http://127.0.0.1:1/x".into(), token: "t0ken".into() });
+    let shared = dir.path().join("shared");
+    std::fs::create_dir(&shared).unwrap();
+
+    let lead = StartSpec { name: "lead".into(), place: Place::MainCheckout, mcp: mcp(), ..spec(&repo) };
+    std::os::unix::fs::symlink(&shared, repo.join(".coord")).unwrap();
+    assert!(r.start(&lead).await.unwrap_err().to_string().contains("link"));
+    std::fs::remove_file(repo.join(".coord")).unwrap();
+
+    std::os::unix::fs::symlink(&shared, repo.join(".git/coord")).unwrap();
+    assert!(r.start(&StartSpec { mcp: mcp(), ..spec(&repo) }).await.is_err());
+    assert_eq!(std::fs::read_dir(&shared).unwrap().count(), 0);
+
+    // A link in the folder is replaced, and what it leads to stays as it is.
+    let mine = dir.path().join("mine");
+    std::fs::write(&mine, "mine").unwrap();
+    std::fs::create_dir(repo.join(".coord")).unwrap();
+    std::os::unix::fs::symlink(&mine, repo.join(".coord/.gitignore")).unwrap();
+    r.start(&lead).await.unwrap();
+    assert_eq!(std::fs::read_to_string(&mine).unwrap(), "mine");
 }

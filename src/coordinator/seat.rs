@@ -3,6 +3,7 @@
 use anyhow::{Context, Result};
 
 use crate::model::{AgentRef, Feature, FeatureState, Phase, Provider, Recipient, Round, State, Task, Worker};
+use crate::runner::Sandbox;
 
 /// The coder of a task, or a reviewer of it, for one round.
 #[derive(Debug, Clone)]
@@ -20,6 +21,11 @@ impl Seat {
 
     pub fn reviewer(f: &Feature, t: &Task, provider: Provider) -> Seat {
         Seat { reviewer: Some(provider), ..Seat::coder(f, t) }
+    }
+
+    pub fn sandbox(&self) -> Sandbox {
+        // A coder talks to the coordinator over the network. A reviewer only writes its review.
+        if self.reviewer.is_some() { Sandbox::Full } else { Sandbox::Files }
     }
 
     /// The seat with this [`Seat::address`].

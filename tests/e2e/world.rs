@@ -201,7 +201,6 @@ impl World {
         request.send().await.unwrap().status().as_u16()
     }
 
-    /// Turns something on that the stand-in for Termic can do, until the file is removed.
     /// Adds a line to the settings, and starts the coordinator again.
     pub async fn set(&mut self, line: &str) {
         self.kill_daemon();
@@ -211,6 +210,7 @@ impl World {
         self.start_daemon().await;
     }
 
+    /// Turns something on that the stand-in for Termic can do, until the file is removed.
     pub fn termic_has(&self, what: &str) -> PathBuf {
         let file = self.dir.path().join("termic").join(what);
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
@@ -413,6 +413,9 @@ impl Agent {
     }
     fn file(&self, ext: &str) -> PathBuf {
         self.root.join(format!("{}.{ext}", self.info["id"].as_str().unwrap()))
+    }
+    pub fn works(&self) -> bool {
+        std::fs::read_to_string(self.file("state")).is_ok_and(|s| s == "working")
     }
     pub fn stops(&self) {
         std::fs::write(self.file("state"), "done").unwrap();

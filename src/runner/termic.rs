@@ -3,6 +3,7 @@
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -39,6 +40,8 @@ pub struct TermicRunner {
     /// A private folder for the files that carry tokens to agents.
     tokens: PathBuf,
     env: Vec<(OsString, OsString)>,
+    /// Set once this Termic is known to. One that doesn't may be updated meanwhile.
+    sees_questions: OnceLock<()>,
 }
 
 struct Answer {
@@ -56,6 +59,9 @@ impl From<Output> for Answer {
         }
     }
 }
+
+/// In the help of `termic send` since it looks at the screen before it types.
+const SEES_MENUS: &str = "menu on the agent's screen";
 
 /// What `termic panel` prints.
 #[derive(Deserialize)]
@@ -84,7 +90,7 @@ impl Answer {
 
 impl TermicRunner {
     pub fn new(command: impl Into<PathBuf>, tokens: impl Into<PathBuf>) -> TermicRunner {
-        TermicRunner { command: command.into(), tokens: tokens.into(), env: vec![] }
+        TermicRunner { command: command.into(), tokens: tokens.into(), env: vec![], sees_questions: OnceLock::new() }
     }
 
     pub fn with_env(mut self, key: impl AsRef<OsStr>, value: impl AsRef<OsStr>) -> TermicRunner {
@@ -228,8 +234,8 @@ fn agent_id(provider: Provider) -> &'static str {
     }
 }
 
-/// Which providers `termic agents` has enabled and installed. Termic looks for programs when it starts,
-/// so one that it misses may have been installed since, and is looked for once more.
+/// Which providers `termic agents` has enabled and installed. Termic looks for programs only when it
+/// starts, so one that it misses may be there by now, and `installed` looks once more.
 pub fn available_agents(answer: &Value, installed: impl Fn(&str) -> bool) -> Vec<Provider> {
     let agents = || answer["agents"].as_array().into_iter().flatten();
     let there = |p: &Provider| {
@@ -262,15 +268,16 @@ fn developer_dir() -> Option<&'static Path> {
 /// nothing else of the main checkout, so a lead's token is safe from coders beside it.
 async fn token_place(spec: &StartSpec) -> Result<PathBuf> {
     let dir = match spec.place {
-        Place::MainCheckout => {
-            let dir = spec.repo.join(".coord");
-            create_private_dir(&dir)?;
-            // Git never sees this folder, and the repository's own .gitignore stays as it is.
-            std::fs::write(dir.join(".gitignore"), "*\n")?;
-            dir
-        }
+        Place::MainCheckout => spec.repo.join(".coord"),
         _ => git::common_dir(&spec.repo).await?.join("coord"),
     };
+    // An agent, or a commit, could have it lead to where others can read.
+    ensure!(!dir.is_symlink(), "{} is a link. Remove it, because tokens go there", dir.display());
+    create_private_dir(&dir)?;
+    if spec.place == Place::MainCheckout {
+        // Git never sees this folder, and the repository's own .gitignore stays as it is.
+        write_private(&dir.join(".gitignore"), b"*\n")?;
+    }
     Ok(dir.join(format!("{}.json", spec.name)))
 }
 
@@ -323,8 +330,9 @@ fn agent_ref(task: &Value) -> Result<AgentRef> {
 #[async_trait]
 impl AgentRunner for TermicRunner {
     async fn start(&self, spec: &StartSpec) -> Result<AgentRef> {
-        let token = token_place(spec).await?;
+        let mut token = PathBuf::new();
         if let Some(mcp) = &spec.mcp {
+            token = token_place(spec).await?;
             write_token_file(&token, &token_link(&self.tokens, &spec.name), mcp, spec)?;
         }
         let mut args = new_args(spec, &token, developer_dir());
@@ -372,7 +380,8 @@ impl AgentRunner for TermicRunner {
             self.type_in(&args, text).await
         };
         let mut a = send("--queue").await?;
-        if ![0, NEEDS_INPUT, NOT_RUNNING, NOT_DELIVERED].contains(&a.code) && reopen {
+        if ![0, NEEDS_INPUT, NOT_RUNNING, NOT_DELIVERED].contains(&a.code) && reopen && running(&task).next().is_none()
+        {
             let resumed = send("--resume").await?;
             if resumed.code == 0 {
                 a = resumed;
@@ -448,8 +457,15 @@ impl AgentRunner for TermicRunner {
     }
 
     async fn sees_questions(&self) -> bool {
-        // Both came to Termic with its panels. An older one doesn't know this command.
-        self.run(None, &strings(&["panel", "--help"]), None, COMMAND_LIMIT).await.is_ok_and(|a| a.code == 0)
+        if self.sees_questions.get().is_none() {
+            let help = self.run(None, &strings(&["send", "--help"]), None, COMMAND_LIMIT).await;
+            let says = |a: Answer| a.stdout.split_whitespace().collect::<Vec<_>>().join(" ").contains(SEES_MENUS);
+            if !help.is_ok_and(says) {
+                return false;
+            }
+        }
+        self.sees_questions.get_or_init(|| ());
+        true
     }
 
     async fn available(&self) -> Result<Vec<Provider>> {

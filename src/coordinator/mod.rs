@@ -14,7 +14,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::sync::Notify;
@@ -35,6 +35,8 @@ use seat::Seat;
 
 /// The profile the coordinator writes under on Board.
 const COORDINATOR: &str = "coordinator";
+const NO_SANDBOX: &str = "Termic didn't use its own sandbox. If this project runs in Docker by default, turn that off \
+                          in the project's settings in Termic";
 const NOT_KNOWN_YET: &str = "the coordinator doesn't know this coder yet. Try again in a moment";
 
 pub struct Coordinator {
@@ -225,6 +227,11 @@ impl Coordinator {
             // Without an id, the coordinator went down while Termic opened the tab.
             let agent = lead.agent.as_ref().map_or_else(|| lead_tab(lead), |a| a.id.clone());
             if let Some(found) = self.runner.find(&agent).await? {
+                ensure!(
+                    self.runner.is_sandboxed(&found.agent, Sandbox::Files).await?,
+                    "the lead in the Termic tab {} runs without a sandbox. Archive it there, and run this again",
+                    found.agent.name
+                );
                 let tab = found.agent.name.clone();
                 let moved = target.is_some_and(|t| t != lead.target);
                 ensure!(!moved, "the lead in the Termic tab {tab} merges into {}. Archive it first", lead.target);
@@ -245,6 +252,7 @@ impl Coordinator {
         }
         let target =
             target.or(current).context("no branch is checked out. Name the one to merge into with --target")?;
+        let programs = git::programs(&repo).await?;
         let token = new_token();
         let (lead, busy) = self
             .store
@@ -256,6 +264,7 @@ impl Coordinator {
                     repo: repo.clone(),
                     target,
                     token_sha: token_sha(&token),
+                    programs,
                     agent: None,
                 };
                 s.leads.retain(|l| l.id != lead.id);
@@ -278,10 +287,10 @@ impl Coordinator {
                 yolo: false,
             })
             .await?;
-        if let Err(e) = self.check_sandbox(&agent, Sandbox::Files).await {
+        if !self.runner.is_sandboxed(&agent, Sandbox::Files).await? {
             self.runner.stop(&agent).await?;
             self.runner.remove(&agent).await?;
-            return Err(e);
+            bail!(NO_SANDBOX);
         }
         let name = agent.name.clone();
         self.change(|s| {
@@ -297,21 +306,18 @@ impl Coordinator {
     // The plan.
 
     pub async fn draft_plan(&self, lead: &str, draft: PlanDraft) -> Result<Value> {
-        let mut reviewers = self.config.reviewers.clone();
-        if self.config.only_available_agents {
-            let there = self.runner.available().await?;
-            for t in &draft.tasks {
-                let coder = t.coder.unwrap_or(Provider::Claude);
-                ensure!(there.contains(&coder), "{coder} isn't available in Termic, so it can't write task {}", t.key);
-            }
-            reviewers.retain(|r| there.contains(r));
-            ensure!(!reviewers.is_empty(), "none of the reviewers in config.toml is available in Termic");
-        }
+        let only = self.config.only_available_agents;
+        let there = if only { self.runner.available().await? } else { Provider::ALL.to_vec() };
+        let reviewers: Vec<_> = self.config.reviewers.iter().copied().filter(|r| there.contains(r)).collect();
+        ensure!(!reviewers.is_empty(), "none of the reviewers in config.toml is available in Termic");
         let feature = self
             .store
             .update(|s| {
                 let id = format!("f{}", s.features.len() + 1);
                 let f = Feature::from_draft(id, new_uid(), lead.into(), draft, &reviewers)?;
+                if let Some(t) = f.tasks.iter().find(|t| !there.contains(&t.coder)) {
+                    bail!("{} isn't available in Termic, so it can't write task {}", t.coder, t.key);
+                }
                 s.features.push(f.clone());
                 Ok(f)
             })
@@ -429,6 +435,7 @@ impl Coordinator {
             // Its tab was archived. What was reviewed can't have changed.
             return Ok((t, reviewed, target));
         }
+        self.check_programs(lead, &agent.path).await?;
         let clean = git::is_clean(&agent.path).await?;
         let commit = t.merge_gate(&git::head(&agent.path).await?, clean, &target)?;
         Ok((t, commit, target))
@@ -558,6 +565,7 @@ impl Coordinator {
         let (l, f) = self.store.read(|s| anyhow::Ok((s.lead(lead)?.clone(), s.feature(feature)?.clone()))).await?;
         let trailer = format!("Coordinator-Task: {}/{task}", f.channel());
         let message = format!("Merge {task}: {}\n\n{}\n\n{trailer}", t.title, f.title);
+        self.check_programs(lead, &l.repo).await?;
         let merged = git::merge(&l.repo, target, commit, &message).await.map_err(|e| match e {
             MergeError::Dirty(dir) => anyhow::anyhow!(
                 "{} is checked out in {} with uncommitted changes. The person has to commit or stash them first",
@@ -757,6 +765,7 @@ impl Coordinator {
         ensure!(t.phase == Phase::Coding, "your work is already with the reviewers");
         let agent = t.worker.agent.context(NOT_KNOWN_YET)?;
         let lead = self.store.read(|s| s.lead(&f.lead).cloned()).await?;
+        self.check_programs(&f.lead, &agent.path).await?;
         let commit = git::head(&agent.path).await?;
         ensure!(
             git::merge_base(&agent.path, &lead.target, &commit).await? != commit,

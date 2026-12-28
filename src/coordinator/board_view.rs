@@ -108,7 +108,7 @@ pub fn reviewed(s: &mut State, reviewer: &Seat) {
 /// All reviews of `t` are in, so everyone may read them.
 pub fn opened(s: &mut State, f: &Feature, t: &Task) -> anyhow::Result<()> {
     for r in t.unsealed_reviews()? {
-        say(s, f, COORDINATOR, None, prompts::board_review(&r));
+        say(s, f, COORDINATOR, None, prompts::review_text(&r));
     }
     Ok(())
 }

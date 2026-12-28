@@ -23,6 +23,7 @@ fn running(tasks: &[(&str, &[&str])]) -> State {
         repo: "/repo".into(),
         target: "main".into(),
         token_sha: String::new(),
+        programs: vec![],
         agent: Some(agent("lead")),
     };
     State { leads: vec![lead], features: vec![f], ..State::default() }

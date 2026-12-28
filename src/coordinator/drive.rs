@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 
 use super::seat::Seat;
 use super::{COORDINATOR, Coordinator, ask, board_view, fresh_watch, new_token, now, token_sha};
@@ -16,7 +16,7 @@ use crate::model::{
 };
 use crate::prompts;
 use crate::review::{Answer, ReviewFolder};
-use crate::runner::{McpAccess, Place, Sandbox, StartSpec, WaitOutcome};
+use crate::runner::{McpAccess, Place, StartSpec, WaitOutcome};
 
 /// How long to pause before an idle agent is looked at again, or a failed step is repeated.
 const PAUSE: Duration = Duration::from_secs(5);
@@ -27,8 +27,8 @@ const WORKED: Duration = Duration::from_secs(3);
 const STOP_ATTEMPTS: u32 = 5;
 
 const ASKS: &str = "waits for input";
-const UNSEEN: &str = "hasn't begun, and may be asking something. Look at its tab. If it asks nothing there, cancel \
-                      the plan and start it again";
+const UNSEEN: &str = "hasn't begun, and may be asking something. Answer it in its tab. Then cancel the plan and \
+                      start it again, because this Termic can't tell when it is answered";
 
 #[derive(Debug, Clone)]
 enum Job {
@@ -42,8 +42,8 @@ enum Job {
 
 enum PutAway {
     Removed,
-    /// Stopped, with its files still in this folder.
-    Kept(PathBuf),
+    /// Stopped, with its files still in this folder, and why.
+    Kept(PathBuf, String),
     /// Termic doesn't have it.
     NotThere,
 }
@@ -223,22 +223,23 @@ impl Coordinator {
                 self.runner.start(&spec).await?
             }
         };
-        let (sandbox, review_of) = match seat.reviewer {
-            Some(_) => (Sandbox::Full, Some(lead.repo.as_path())),
-            None => (Sandbox::Files, None),
-        };
-        if let Err(e) = self.check_sandbox(&agent, sandbox).await {
-            self.put_away(&agent, review_of).await?;
-            return Err(e);
+        // When Termic doesn't answer this, the agent stays, and the next try finds it.
+        if !self.runner.is_sandboxed(&agent, seat.sandbox()).await? {
+            self.put_away(&agent, seat.reviewer.map(|_| lead.repo.as_path()), &lead.id).await?;
+            bail!(super::NO_SANDBOX);
         }
         Ok(agent)
     }
 
-    pub(super) async fn check_sandbox(&self, agent: &AgentRef, sandbox: Sandbox) -> Result<()> {
+    /// Refuses to run git for a repository whose settings an agent may have changed.
+    pub(super) async fn check_programs(&self, lead: &str, dir: &Path) -> Result<()> {
+        let known = self.store.read(|s| s.lead(lead).map(|l| l.programs.clone())).await?;
+        let new: Vec<_> = git::programs(dir).await?.into_iter().filter(|p| !known.contains(p)).collect();
         ensure!(
-            self.runner.is_sandboxed(agent, sandbox).await?,
-            "Termic didn't use its own sandbox. If this project runs in Docker by default, turn that off in the \
-             project's settings in Termic"
+            new.is_empty(),
+            "git isn't used here, because the repository's own git settings name programs that weren't there when \
+             the lead was started: {}. Remove them. A person who wants them archives the lead and starts a new one",
+            new.join(", ")
         );
         Ok(())
     }
@@ -260,7 +261,7 @@ impl Coordinator {
             prompt: prompts::coder(f, t),
             place: Place::NewWorktree { base: git::clear_name(&lead.repo, &lead.target).await? },
             mcp: Some(McpAccess { url: format!("{}/agent", self.config.url()), token }),
-            sandbox: Sandbox::Files,
+            sandbox: Seat::coder(f, t).sandbox(),
             yolo: true,
         })
     }
@@ -274,6 +275,7 @@ impl Coordinator {
         provider: Provider,
     ) -> Result<StartSpec> {
         self.check_isolation()?;
+        self.check_programs(&lead.id, &lead.repo).await?;
         let round = t.round().context("no round is open")?;
         let commit = &round.commit;
         let base = git::merge_base(&lead.repo, &round.target, commit).await?;
@@ -286,7 +288,7 @@ impl Coordinator {
             prompt: prompts::reviewer(f, t, &base, &path),
             place: Place::Existing { path },
             mcp: None,
-            sandbox: Sandbox::Full,
+            sandbox: Seat::reviewer(f, t, provider).sandbox(),
             yolo: true,
         })
     }
@@ -310,7 +312,7 @@ impl Coordinator {
             if matches!(outcome, Ok(WaitOutcome::Running)) || began.elapsed() > WORKED {
                 idle_since = Instant::now();
                 // After a question at its start it may only have taken the answer.
-                if outcome.is_ok() && worker.prompt.is_some() && worker.watch.attention.is_none() {
+                if outcome.is_ok() && worker.unbegun() && worker.watch.attention.as_deref() != Some(ASKS) {
                     self.change(|s| {
                         seat.find_mut(s).into_iter().for_each(|w| w.prompt = None);
                         Ok(())
@@ -339,8 +341,8 @@ impl Coordinator {
                 },
             };
             let Some((_, worker)) = self.watched(seat).await else { return Ok(()) };
+            let unbegun = worker.unbegun();
             let watch = worker.watch;
-            let unbegun = worker.prompt.is_some();
             let idle = idle_since.elapsed().min(Duration::from_millis(now().saturating_sub(watch.since)));
             // A reviewer isn't brought back, because Termic would work out its sandbox anew.
             if seat.reviewer.is_some()
@@ -398,9 +400,10 @@ impl Coordinator {
             let lead = s.feature(&seat.feature)?.lead.clone();
             let Some(w) = seat.find_mut(s) else { return Ok(()) };
             let times = w.replaced + 1;
-            let unbegun = w.prompt.is_some();
+            let unbegun = w.unbegun();
             // Each one waits longer for its start than the one before.
-            let watch = Watch { attempts: w.replaced, ..fresh_watch() };
+            let attention = w.watch.attention.take().filter(|_| unbegun);
+            let watch = Watch { attempts: w.replaced, attention, ..fresh_watch() };
             *w = Worker { replaced: times, watch, ..Worker::reviewer() };
             s.retire(&lead, gone, true);
             if unbegun {
@@ -529,7 +532,7 @@ impl Coordinator {
     // Stopping.
 
     async fn stop(&self, retired: &Retired) -> Result<()> {
-        let result = self.put_away(&retired.agent, retired.review_of.as_deref()).await;
+        let result = self.put_away(&retired.agent, retired.review_of.as_deref(), &retired.lead).await;
         let attempts = retired.attempts + 1;
         let tab = &retired.agent.name;
         let again = match &result {
@@ -551,12 +554,11 @@ impl Coordinator {
                         s.retired.remove(i);
                         None
                     }
-                    Ok(PutAway::Kept(path)) => {
+                    Ok(PutAway::Kept(path, why)) => {
                         s.retired.remove(i);
                         let path = path.display();
                         Some(format!(
-                            "The coder in the Termic tab {tab} had work that is on no branch. It is stopped, and the \
-                             work is in {path}."
+                            "The coder in the Termic tab {tab} is stopped, and its work is still in {path}: {why}."
                         ))
                     }
                     Err(e) => {
@@ -580,7 +582,7 @@ impl Coordinator {
 
     /// Ends an agent and removes its files. A coder's folder stays when it holds work that is on no
     /// branch. `review_of` is the repository of a reviewer.
-    async fn put_away(&self, agent: &AgentRef, review_of: Option<&Path>) -> Result<PutAway> {
+    async fn put_away(&self, agent: &AgentRef, review_of: Option<&Path>, lead: &str) -> Result<PutAway> {
         // Before anything else, so that it changes nothing after the look at its folder.
         let stopped = self.runner.stop(agent).await?;
         if let Some(repo) = review_of {
@@ -589,9 +591,13 @@ impl Coordinator {
             git::remove_review_copy(repo, &self.review_place(&agent.name)).await?;
         } else if let Some(coder) = &stopped
             && coder.path.exists()
-            && !(git::is_clean(&coder.path).await? && git::is_on_a_branch(&coder.path).await?)
         {
-            return Ok(PutAway::Kept(coder.path.clone()));
+            if let Err(e) = self.check_programs(lead, &coder.path).await {
+                return Ok(PutAway::Kept(coder.path.clone(), format!("{e:#}")));
+            }
+            if !(git::is_clean(&coder.path).await? && git::is_on_a_branch(&coder.path).await?) {
+                return Ok(PutAway::Kept(coder.path.clone(), "some of it is on no branch".into()));
+            }
         }
         let Some(stopped) = stopped else { return Ok(PutAway::NotThere) };
         self.runner.remove(&stopped).await?;
