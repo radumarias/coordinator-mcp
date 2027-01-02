@@ -1643,7 +1643,9 @@ async fn agents_start_as_termic_is_set() {
     std::fs::write(w.termic_has("defaults"), r#"{"sandbox": "monitor", "yolo": false}"#).unwrap();
     w.finish(&agent, &coder, "a.rs", "1").await;
     let reviewer = w.agent("f1-api_r1-codex").await;
-    assert_eq!((&reviewer.info["sandbox"], &reviewer.info["yolo"]), (&json!("monitor"), &json!(false)));
+    // Where there is a sandbox, a reviewer is in it whatever the person set.
+    let wanted = if cfg!(target_os = "macos") { "enforce" } else { "monitor" };
+    assert_eq!((&reviewer.info["sandbox"], &reviewer.info["yolo"]), (&json!(wanted), &json!(false)));
 }
 
 #[tokio::test]
