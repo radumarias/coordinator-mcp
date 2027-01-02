@@ -34,6 +34,7 @@ async fn from_chat_to_merge(protocol: Protocol) {
     let (agent, coder) = w.coder("f1-api").await;
     assert_eq!(coder.tools().await, AGENT_TOOLS);
     assert!(agent.info["yolo"].as_bool().unwrap());
+    assert_eq!(agent.prompt().contains("--no-gpg-sign"), cfg!(target_os = "macos"));
     let c = w.finish(&agent, &coder, "retry.rs", "fn retry() {}\n").await;
 
     let reviewer = w.agent("f1-api_r1-codex").await;

@@ -13,10 +13,17 @@ fn feature() -> Feature {
 #[test]
 fn the_coder_is_told_to_commit_report_and_who_else_is_there() {
     let f = feature();
-    let p = prompts::coder(&f, &f.tasks[0]);
+    let p = prompts::coder(&f, &f.tasks[0], false);
     for needle in ["Do it.", "commit", "report", "ask_lead", "ui"] {
         assert!(p.contains(needle), "missing {needle:?} in {p}");
     }
+}
+
+#[test]
+fn only_a_coder_that_cannot_reach_the_signing_keys_is_told_not_to_sign() {
+    let f = feature();
+    assert!(prompts::coder(&f, &f.tasks[0], true).contains("--no-gpg-sign"));
+    assert!(!prompts::coder(&f, &f.tasks[0], false).contains("sign"), "without a sandbox it signs as the person does");
 }
 
 #[test]

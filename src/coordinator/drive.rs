@@ -271,7 +271,7 @@ impl Coordinator {
             repo: lead.repo.clone(),
             provider: t.coder,
             beside: lead.agent.as_ref().map(|a| a.id.clone()),
-            prompt: prompts::coder(f, t),
+            prompt: prompts::coder(f, t, self.runner.isolates()),
             place: Place::NewWorktree { base: git::clear_name(&lead.repo, &lead.target).await? },
             mcp: Some(McpAccess { url: format!("{}/agent", self.config.url()), token }),
             sandbox: Seat::coder(f, t).sandbox(),

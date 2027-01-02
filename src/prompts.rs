@@ -45,7 +45,14 @@ pub fn lead(lead: &Lead, busy: bool) -> String {
     )
 }
 
-pub fn coder(f: &Feature, t: &Task) -> String {
+/// A `caged` coder is kept from the keys that the person signs commits with.
+pub fn coder(f: &Feature, t: &Task, caged: bool) -> String {
+    let unsigned = if caged {
+        "- Your sandbox can't reach the keys that sign commits. So commit with `git commit --no-gpg-sign`, and use the \
+         same option when you are asked to merge something in. Other git settings stay as they are.\n"
+    } else {
+        ""
+    };
     let others: Vec<_> =
         f.tasks.iter().filter(|o| o.key != t.key).map(|o| format!("{} ({})", o.key, o.title)).collect();
     let others = if others.is_empty() {
@@ -68,6 +75,7 @@ pub fn coder(f: &Feature, t: &Task) -> String {
          - If you need a decision, call ask_lead and then stop. The answer is typed to you here.\n\
          - When you are done, commit everything and call report with status \"done\". Reviewers \
          then check exactly that commit, so leave nothing uncommitted.\n\
+         {unsigned}\
          - Messages that start with [coordinator] come from the program that runs this work.",
         key = t.key,
         title = f.title,
