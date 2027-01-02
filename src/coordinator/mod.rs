@@ -28,7 +28,7 @@ use crate::model::{
 };
 use crate::past;
 use crate::prompts;
-use crate::review::ReviewFolder;
+use crate::review::{ReviewFolder, Severity};
 use crate::runner::{AgentRunner, Defaults, McpAccess, Place, StartSpec};
 use crate::store::Store;
 use crate::text::plain;
@@ -488,7 +488,8 @@ impl Coordinator {
 
     pub async fn propose_merge(&self, lead: &str, feature: &str, task: &str) -> Result<Approval> {
         let (t, commit, target) = self.mergeable(lead, feature, task).await?;
-        let reviews: usize = t.rounds.iter().filter(|r| r.commit == commit).map(|r| r.reviews.len()).sum();
+        let reviews: usize =
+            t.rounds.iter().filter(|r| r.commit == commit && r.target == target).map(|r| r.reviews.len()).sum();
         let mut question = format!(
             "Merge {task} ({}) into {target}?\n\nReviews of commit {commit}: {}.",
             t.title,
@@ -677,6 +678,10 @@ impl Coordinator {
             .change(|s| {
                 let f = s.feature_mut(feature)?;
                 let t = f.task_mut(task)?;
+                // The question named them, and a yes accepted them.
+                for finding in t.findings.iter_mut().filter(|f| f.is_open(Severity::Blocking)) {
+                    finding.status = FindingStatus::Waived { reason: "merged with it".into() };
+                }
                 t.phase = Phase::Merged;
                 t.merged = Some(merged.clone());
                 t.files.extend(files);

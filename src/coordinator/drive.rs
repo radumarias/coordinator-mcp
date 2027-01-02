@@ -16,7 +16,7 @@ use crate::model::{
 };
 use crate::prompts;
 use crate::review::{Answer, ReviewFolder};
-use crate::runner::{Defaults, McpAccess, Place, StartSpec, WaitOutcome};
+use crate::runner::{Defaults, McpAccess, Place, Sandbox, StartSpec, WaitOutcome};
 
 /// How long to pause before an idle agent is looked at again, or a failed step is repeated.
 const PAUSE: Duration = Duration::from_secs(5);
@@ -184,8 +184,9 @@ impl Coordinator {
     ) -> Result<()> {
         self.store
             .update(|s| {
-                let Some(worker) = seat.find_mut(s) else {
-                    // The plan was cancelled in the meantime. One that failed may have started all the same.
+                let still = seat.find(s).is_some_and(|w| seat.agent_name(f, w) == name);
+                let Some(worker) = seat.find_mut(s).filter(|_| still) else {
+                    // The plan was cancelled in the meantime, or the lead started other reviews. One that failed may have started all the same.
                     let agent = started.unwrap_or_else(|_| AgentRef::named(name));
                     s.retire(&lead.id, agent, seat.reviewer.is_some());
                     return Ok(());
@@ -225,6 +226,19 @@ impl Coordinator {
             None => defaults.for_worker(),
             Some(_) => defaults.for_reviewer(self.runner.isolates()),
         };
+        if let (None, Some(before), None) = (seat.reviewer, &t.archived, &t.worker.prompt) {
+            let spec = self.coder_spec(name.into(), how, f, t, lead).await?;
+            if let Some(agent) = self.runner.restore(before, &spec).await? {
+                // It comes back in the sandbox it was started with. The person may want more now.
+                let open = matches!(how.sandbox, Sandbox::Off | Sandbox::Watched);
+                if open || self.runner.is_sandboxed(&agent, how.sandbox).await? {
+                    return Ok(agent);
+                }
+                if let PutAway::Kept(path, why) = self.put_away(&agent, None, &lead.id).await? {
+                    bail!("ran without a sandbox before, and its work is still in {}: {why}", path.display());
+                }
+            }
+        }
         // It may be there already, if the coordinator went down just after starting it.
         let agent = match self.runner.find(name).await? {
             Some(found) => found.agent,
@@ -233,12 +247,6 @@ impl Coordinator {
                     None => self.coder_spec(name.into(), how, f, t, lead).await?,
                     Some(provider) => self.reviewer_spec(name.into(), how, f, t, lead, provider).await?,
                 };
-                if let Some(before) = t.archived.as_ref().filter(|_| seat.reviewer.is_none())
-                    && let Some(agent) = self.runner.restore(before, &spec).await?
-                {
-                    // In the sandbox it was started with.
-                    return Ok(agent);
-                }
                 self.store
                     .update(|s| {
                         if let Some(worker) = seat.find_mut(s) {

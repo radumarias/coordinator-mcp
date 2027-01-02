@@ -33,7 +33,8 @@ as it is, call waive_finding.
 a question. Set auto_merge in a plan only when they or their instructions ask for that. After the merge \
 the coder's worktree goes away, and its conversation stays.
 
-Coders commit, and push their own branch when that is asked for. Push the branch that work is merged \
+Coders commit, and push their own branch when that is asked for. Their sandbox can sign with GPG and not \
+with an SSH key. When one can't sign, ask the person whether it may commit without a signature. Push the branch that work is merged \
 into, or open a pull request, only when the person or the instructions say so.
 
 The person follows planned work in a panel beside this chat, and only planned work shows there. So \

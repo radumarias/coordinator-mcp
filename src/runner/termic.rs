@@ -9,7 +9,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use async_trait::async_trait;
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::{mpsc, watch};
@@ -44,7 +44,6 @@ pub struct TermicRunner {
     keys: Keys,
     /// Set once this Termic is known to. One that doesn't may be updated meanwhile.
     sees_questions: OnceLock<()>,
-    opens_files: OnceLock<()>,
 }
 
 struct Answer {
@@ -65,8 +64,6 @@ impl From<Output> for Answer {
 
 /// In the help of `termic send` since it looks at the screen before it types.
 const SEES_MENUS: &str = "menu on the agent's screen";
-/// In the help of `termic new` since it can open more files to one sandbox.
-const OPENS_FILES: &str = "--allow-path";
 
 /// What `termic panel` prints.
 #[derive(Deserialize)]
@@ -101,7 +98,6 @@ impl TermicRunner {
             env: vec![],
             keys: Keys::default(),
             sees_questions: OnceLock::new(),
-            opens_files: OnceLock::new(),
         }
     }
 
@@ -191,18 +187,29 @@ impl TermicRunner {
         Ok(file)
     }
 
-    /// The files to open to this agent's sandbox, so that it signs commits as the person does.
-    async fn key_files(&self, spec: &StartSpec) -> Vec<PathBuf> {
-        // Without a sandbox it has them, and a reviewer commits nothing.
+    /// Gives an agent in the sandbox what it needs to sign commits as the person does, beside its token.
+    async fn give_signing_home(&self, spec: &StartSpec) -> Option<PathBuf> {
+        // Without a sandbox it has the person's own, and a reviewer commits nothing.
         if !self.isolates() || spec.sandbox != Sandbox::Files {
-            return vec![];
+            return None;
         }
-        let files = self.keys.open(&spec.repo).await;
-        if !files.is_empty() && !self.help_says("new", OPENS_FILES, &self.opens_files).await {
-            tracing::warn!("this Termic can't open the files that signing needs, so {} can't sign commits", spec.name);
-            return vec![];
-        }
-        files
+        self.keys.wake(&spec.repo).await;
+        let made = async {
+            // Out of reach of agents, so that none has a file here lead somewhere else meanwhile.
+            let stage = self.tokens.join(format!("{}.gpg", spec.name));
+            let _ = std::fs::remove_dir_all(&stage);
+            if !self.keys.make_home(&spec.repo, &stage).await? {
+                return Ok(None);
+            }
+            let home = signing_home(&token_place(spec).await?);
+            remove_signing_home(&home);
+            std::fs::rename(&stage, &home)?;
+            anyhow::Ok(Some(home))
+        };
+        made.await.unwrap_or_else(|e| {
+            tracing::warn!("{} can't sign commits: {e:#}", spec.name);
+            None
+        })
     }
 
     /// Termic's id for the project in this folder. A new one gets there with its lead.
@@ -239,8 +246,8 @@ fn strings(args: &[&str]) -> Vec<String> {
 
 /// `termic new` for this agent. The prompt goes in on standard input and the token in a file, so
 /// neither shows in the process list. `developer_dir` is where the sandbox finds git and other tools.
-/// `files` are opened to its sandbox besides its own.
-pub fn new_args(spec: &StartSpec, token: &Path, developer_dir: Option<&Path>, files: &[PathBuf]) -> Vec<String> {
+/// `gnupg` is the GnuPG home it signs commits with there.
+pub fn new_args(spec: &StartSpec, token: &Path, developer_dir: Option<&Path>, gnupg: Option<&Path>) -> Vec<String> {
     let mut args = strings(&["new", &spec.name, "--agent", agent_id(spec.provider), "--json", "-p", "-"]);
     if spec.beside.is_none() {
         args.push("--no-group".into());
@@ -252,9 +259,6 @@ pub fn new_args(spec: &StartSpec, token: &Path, developer_dir: Option<&Path>, fi
     }
     // Said either way, because a project can have a default of its own.
     args.extend(strings(&["--sandbox", mode(spec.sandbox)]));
-    for file in files {
-        args.extend(["--allow-path".into(), file.to_string_lossy().into()]);
-    }
     let caged = matches!(spec.sandbox, Sandbox::Files | Sandbox::Full);
     if spec.yolo {
         args.push("--yolo".into());
@@ -274,16 +278,20 @@ pub fn new_args(spec: &StartSpec, token: &Path, developer_dir: Option<&Path>, fi
             _ => args.push(format!("--arg=--mcp-config={}", token.display())),
         }
     }
-    if let Some(dir) = developer_dir {
-        let dir = dir.to_string_lossy();
-        match spec.provider {
-            Provider::Claude => args.push(format!("--arg=--settings={}", json!({"env": {"DEVELOPER_DIR": dir}}))),
-            Provider::Codex => {
-                let dir = toml::Value::String(dir.into());
-                args.extend(["--arg=-c".into(), format!("--arg=shell_environment_policy.set.DEVELOPER_DIR={dir}")]);
-            }
-            Provider::Antigravity => {}
+    let variables = [("DEVELOPER_DIR", developer_dir), ("GNUPGHOME", gnupg)];
+    let set: Vec<_> = variables.iter().filter_map(|(key, dir)| Some((*key, (*dir)?.to_string_lossy()))).collect();
+    match spec.provider {
+        Provider::Claude if !set.is_empty() => {
+            let env: Map<_, _> = set.iter().map(|(key, dir)| (key.to_string(), json!(dir))).collect();
+            args.push(format!("--arg=--settings={}", json!({"env": env})));
         }
+        Provider::Codex => {
+            for (key, dir) in set {
+                let dir = toml::Value::String(dir.into());
+                args.extend(["--arg=-c".into(), format!("--arg=shell_environment_policy.set.{key}={dir}")]);
+            }
+        }
+        _ => {}
     }
     args
 }
@@ -350,9 +358,21 @@ fn token_link(tokens: &Path, name: &str) -> PathBuf {
     tokens.join(format!("{name}.json"))
 }
 
-/// Takes an agent's token away.
+/// The GnuPG home of the agent with this token.
+fn signing_home(token: &Path) -> PathBuf {
+    token.with_extension("gpg")
+}
+
+fn remove_signing_home(home: &Path) {
+    let _ = std::fs::remove_dir_all(home);
+    // An agent may have put something else there.
+    let _ = std::fs::remove_file(home);
+}
+
+/// Takes an agent's token away, and what it signs with.
 fn remove_token(link: &Path) {
     if let Ok(file) = std::fs::read_link(link) {
+        remove_signing_home(&signing_home(&file));
         let _ = std::fs::remove_file(file);
     }
     let _ = std::fs::remove_file(link);
@@ -395,8 +415,8 @@ fn agent_ref(task: &Value) -> Result<AgentRef> {
 impl AgentRunner for TermicRunner {
     async fn start(&self, spec: &StartSpec) -> Result<AgentRef> {
         let token = self.give_token(spec).await?;
-        let files = self.key_files(spec).await;
-        let mut args = new_args(spec, &token, developer_dir(), &files);
+        let gnupg = self.give_signing_home(spec).await;
+        let mut args = new_args(spec, &token, developer_dir(), gnupg.as_deref());
         if let Place::Existing { .. } = spec.place {
             args.extend(["--project".into(), self.project(&spec.repo).await?]);
         }
@@ -410,6 +430,9 @@ impl AgentRunner for TermicRunner {
     }
 
     async fn restore(&self, agent: &AgentRef, spec: &StartSpec) -> Result<Option<AgentRef>> {
+        // First, because it may run as soon as it is back. It looks for them where they were.
+        self.give_token(spec).await?;
+        self.give_signing_home(spec).await;
         if self.find(&agent.id).await?.is_none() {
             let a = self.run(None, &strings(&["restore", &agent.id, "--json"]), None, COMMAND_LIMIT).await?;
             match a.code {
@@ -422,8 +445,6 @@ impl AgentRunner for TermicRunner {
             }
         }
         let found = self.find(&agent.id).await?.context("Termic brought it back and doesn't have it")?;
-        self.give_token(spec).await?;
-        self.open_keys(&spec.repo).await;
         // Its token goes by the name it was started with.
         Ok(Some(AgentRef { name: spec.name.clone(), ..found.agent }))
     }
@@ -448,7 +469,7 @@ impl AgentRunner for TermicRunner {
 
     async fn open_keys(&self, repo: &Path) {
         if self.isolates() {
-            self.keys.open(repo).await;
+            self.keys.wake(repo).await;
         }
     }
 

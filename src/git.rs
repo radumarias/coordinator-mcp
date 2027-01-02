@@ -114,6 +114,17 @@ pub async fn signs_with_gpg(repo: &Path) -> bool {
     format.is_ok_and(|f| f == "openpgp") && signs(repo).await.unwrap_or(false)
 }
 
+/// What git asks GPG to sign with: the key that is set, or the committer.
+pub async fn signing_key(repo: &Path) -> Result<String> {
+    let set = git(repo, &["config", "--default=", "--get", "user.signingkey"]).await?;
+    if !set.is_empty() {
+        return Ok(set);
+    }
+    let committer = git(repo, &["var", "GIT_COMMITTER_IDENT"]).await?;
+    let (name, _) = committer.rsplit_once('>').context("git doesn't know who commits")?;
+    Ok(format!("{name}>"))
+}
+
 /// The files that differ between two commits.
 pub async fn changed_files(repo: &Path, from: &str, to: &str) -> Result<Vec<String>> {
     let list = git(repo, &["diff", "--name-only", "--no-renames", "-z", from, to]).await?;

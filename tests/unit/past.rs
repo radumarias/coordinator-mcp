@@ -33,6 +33,8 @@ fn a_past_task_is_found_by_its_words_its_files_and_its_commit() {
     assert_eq!(found(&C1[..8]), ["f1"]);
     assert_eq!(found("waits longer dark"), ["f2", "f1"], "the one that says more of it comes first");
     assert_eq!(found("zebra"), [""; 0]);
+    assert_eq!(found("#42"), [""; 0], "that is no reason to list them all");
+    assert_eq!(found("api"), ["f2", "f1"], "a short word counts when there is no other");
     assert_eq!(found(""), ["f2", "f1"], "without words, the newest first");
     assert!(past::find(&state(), "l2", "uploads").is_empty(), "those of another repository");
 }

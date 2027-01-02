@@ -109,7 +109,7 @@ So does bringing a coder back after the merge: elsewhere a new coder gets the ta
 ### Signing and pushing
 
 In the sandbox, commits are signed with your GPG key when your git settings say so.
-The private key stays with the GPG agent outside. Only the file that says where your public keys are is opened to the sandbox.
+The private key stays with the GPG agent outside. In the sandbox there is only a copy of your public key, in a folder for that one agent.
 Pushing over SSH uses your SSH agent. When it has no key, the coordinator loads the ones whose passphrase is in the macOS keychain.
 Signing with an SSH key isn't supported in the sandbox.
 

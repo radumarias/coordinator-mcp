@@ -959,6 +959,9 @@ async fn a_change_of_target_needs_new_reviews() {
     assert!(refused.contains("reported for main") && refused.contains("release"), "{refused}");
     lead.call("request_changes", json!({"feature": f, "task": "api", "note": "Report again"})).await.unwrap();
     coder.call("report", json!({"status": "done", "summary": "For release"})).await.unwrap();
+    let quiet = w.connect(&w.agent("coord-lead").await, Person::CannotBeAsked, Protocol::Current).await;
+    quiet.call("merge", json!({"feature": f, "task": "api"})).await.unwrap();
+    assert!(w.questions().await.to_string().contains(": none"), "nobody compared it with release");
     lead.call("start_reviews", json!({"feature": f, "task": "api"})).await.unwrap();
     let base = git(&w.repo, &["rev-parse", "release"]);
     assert!(w.agent("f1-api_r2-codex").await.prompt().contains(&base), "they see what is new to release");
@@ -1641,4 +1644,56 @@ async fn agents_start_as_termic_is_set() {
     w.finish(&agent, &coder, "a.rs", "1").await;
     let reviewer = w.agent("f1-api_r1-codex").await;
     assert_eq!((&reviewer.info["sandbox"], &reviewer.info["yolo"]), (&json!("monitor"), &json!(false)));
+}
+
+#[tokio::test]
+async fn a_reviewer_still_starting_for_other_reviews_does_not_count() {
+    let w = World::new().await;
+    let lead = w.lead(Person::Approves, Protocol::Current).await;
+    let f = w.started(&lead, &[("api", &[])]).await;
+    let (agent, coder) = w.coder("f1-api").await;
+    w.report(&agent, &coder, "a.rs", "1").await;
+    let slow = w.termic_has("slow-start");
+    let with = |brief: &str| json!({"feature": f, "task": "api", "reviewers": ["codex"], "brief": brief});
+    lead.call("start_reviews", with("Look at the locking")).await.unwrap();
+    eventually("the first one to start", async || w.saved().to_string().contains("What to review").then_some(())).await;
+    lead.call("stop_reviews", json!({"feature": f, "task": "api"})).await.unwrap();
+    lead.call("start_reviews", with("Look at the names")).await.unwrap();
+    std::fs::remove_file(slow).unwrap();
+    eventually("the one with the new brief", async || {
+        let there = w.agents().into_iter().filter(|a| a.name().starts_with("f1-api_r1")).collect::<Vec<_>>();
+        (there.len() == 1 && there[0].prompt().contains("Look at the names")).then_some(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_coder_that_kept_its_work_can_go_on_when_its_task_is_opened_once_more() {
+    let w = World::new().await;
+    let lead = w.lead(Person::Approves, Protocol::Current).await;
+    let f = w.started(&lead, &[("api", &[])]).await;
+    let (agent, coder) = w.coder("f1-api").await;
+    let c = w.finish(&agent, &coder, "a.rs", "1").await;
+    w.review("f1-api", 1, "codex", block(&c, "zebra race")).await;
+    w.review("f1-api", 1, "claude", approve(&c, &[])).await;
+    w.review("f1-api", 1, "antigravity", approve(&c, &[])).await;
+    w.reviews(&lead, &f, "api").await;
+    let task = json!({"feature": f, "task": "api"});
+    lead.call("merge", task.clone()).await.unwrap();
+    let again = |issue: &str| json!({"feature": f, "task": "api", "issue": issue});
+    eventually("the old tab to be forgotten", async || lead.call("reopen_task", again("One")).await.ok()).await;
+    let back = w.agent("f1-api").await;
+    back.told("One").await;
+    let open = &w.saved()["features"][0]["tasks"][0]["findings"][0]["status"];
+    assert!(open["waived"].is_object(), "the yes to the merge accepted it: {open}");
+
+    back.write("half-done.rs", "x");
+    lead.call("cancel_plan", json!({"feature": f})).await.unwrap();
+    w.agent("coord-lead").await.told("is stopped, and its work is still in").await;
+    lead.call("reopen_task", again("Two")).await.unwrap();
+    back.told("Two").await;
+    let coder = w.connect(&back, Person::CannotBeAsked, Protocol::Current).await;
+    w.report(&back, &coder, "half-done.rs", "done").await;
+    lead.call("merge", task).await.unwrap();
+    assert!(w.main_has("half-done.rs"));
 }

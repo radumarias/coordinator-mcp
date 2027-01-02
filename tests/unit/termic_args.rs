@@ -24,7 +24,7 @@ fn spec(provider: Provider, place: Place) -> StartSpec {
 fn a_coder_gets_its_own_worktree() {
     let mut s = spec(Provider::Claude, Place::NewWorktree { base: "main".into() });
     s.yolo = true;
-    let a = new_args(&s, Path::new("/token"), None, &[]);
+    let a = new_args(&s, Path::new("/token"), None, None);
     assert_eq!(a[..2], ["new", "f1-api-ab12cd"]);
     for flag in ["--worktree", "--yolo", "--json", "--no-group"] {
         assert!(a.iter().any(|x| x == flag), "missing {flag}: {a:?}");
@@ -37,14 +37,14 @@ fn a_coder_gets_its_own_worktree() {
 fn a_reviewer_gets_the_prepared_worktree_and_the_sandbox() {
     let mut s = spec(Provider::Antigravity, Place::Existing { path: PathBuf::from("/wt") });
     s.sandbox = Sandbox::Full;
-    let a = new_args(&s, Path::new("/token"), None, &[]);
+    let a = new_args(&s, Path::new("/token"), None, None);
     assert!(a.windows(2).any(|w| w == ["--from", "/wt"]));
     assert!(a.windows(2).any(|w| w == ["--sandbox", "enforce"]));
     assert!(a.windows(2).any(|w| w == ["--agent", "agy"]));
     assert!(!a.iter().any(|x| x == "--yolo" || x == "--worktree"));
     s.beside = Some("t1".into());
     assert!(
-        !new_args(&s, Path::new("/token"), None, &[]).iter().any(|x| x == "--no-group"),
+        !new_args(&s, Path::new("/token"), None, None).iter().any(|x| x == "--no-group"),
         "listed with the one it belongs to"
     );
 }
@@ -54,7 +54,7 @@ fn prompts_and_tokens_stay_out_of_the_process_list() {
     for provider in [Provider::Claude, Provider::Codex] {
         let mut s = spec(provider, Place::NewWorktree { base: "main".into() });
         s.mcp = Some(McpAccess { url: "http://127.0.0.1:4110/agent".into(), token: "t0ken".into() });
-        let a = new_args(&s, Path::new("/data/o'brien.json"), None, &[]).join(" ");
+        let a = new_args(&s, Path::new("/data/o'brien.json"), None, None).join(" ");
         assert!(!a.contains("t0ken"), "{a}");
         assert!(!a.contains("secret prompt"), "{a}");
         assert!(a.contains("-p -"), "{a}");
@@ -66,7 +66,7 @@ fn prompts_and_tokens_stay_out_of_the_process_list() {
 fn each_provider_is_called_what_termic_calls_it() {
     for (provider, agent) in [(Provider::Claude, "claude"), (Provider::Codex, "codex"), (Provider::Antigravity, "agy")]
     {
-        let a = new_args(&spec(provider, Place::MainCheckout), Path::new("/token"), None, &[]);
+        let a = new_args(&spec(provider, Place::MainCheckout), Path::new("/token"), None, None);
         assert!(a.windows(2).any(|w| w == ["--agent", agent]), "{a:?}");
     }
 }
@@ -74,7 +74,7 @@ fn each_provider_is_called_what_termic_calls_it() {
 #[test]
 fn the_sandbox_gets_developer_tools_it_can_read() {
     let tools = Path::new("/Library/Developer/CommandLineTools");
-    let args = |provider| new_args(&spec(provider, Place::MainCheckout), Path::new("/token"), Some(tools), &[]);
+    let args = |provider| new_args(&spec(provider, Place::MainCheckout), Path::new("/token"), Some(tools), None);
     let claude = args(Provider::Claude);
     assert!(
         claude
@@ -103,17 +103,23 @@ fn an_agent_is_available_when_it_is_enabled_and_installed() {
 }
 
 #[test]
-fn a_sandbox_is_opened_for_the_files_that_signing_needs() {
-    let files = [PathBuf::from("/Users/alice/.gnupg/common.conf")];
-    let a = new_args(&spec(Provider::Claude, Place::MainCheckout), Path::new("/token"), None, &files);
-    assert!(a.windows(2).any(|w| w == ["--allow-path", "/Users/alice/.gnupg/common.conf"]), "{a:?}");
+fn an_agent_in_the_sandbox_signs_from_a_folder_of_its_own() {
+    let args = |provider| {
+        let tools = Path::new("/tools");
+        new_args(&spec(provider, Place::MainCheckout), Path::new("/token"), Some(tools), Some(Path::new("/r/a.gpg")))
+    };
+    let claude = args(Provider::Claude);
+    let set = r#"--arg=--settings={"env":{"DEVELOPER_DIR":"/tools","GNUPGHOME":"/r/a.gpg"}}"#;
+    assert!(claude.iter().any(|a| a == set), "{claude:?}");
+    let set = r#"--arg=shell_environment_policy.set.GNUPGHOME="/r/a.gpg""#;
+    assert!(args(Provider::Codex).windows(2).any(|w| w == ["--arg=-c", set]));
 }
 
 #[test]
 fn without_a_sandbox_an_agent_asks_as_its_own_settings_say() {
     let free = |provider, yolo| {
         let s = StartSpec { sandbox: Sandbox::Off, yolo, ..spec(provider, Place::MainCheckout) };
-        new_args(&s, Path::new("/token"), None, &[])
+        new_args(&s, Path::new("/token"), None, None)
     };
     let claude = free(Provider::Claude, false);
     assert!(claude.windows(2).any(|w| w == ["--sandbox", "off"]));
@@ -123,7 +129,7 @@ fn without_a_sandbox_an_agent_asks_as_its_own_settings_say() {
     assert!(free(Provider::Codex, false).windows(2).any(|w| w == ["--arg=-c", auto]));
     let yolo = free(Provider::Codex, true);
     assert!(yolo.iter().any(|a| a == "--yolo") && !yolo.iter().any(|a| a == auto));
-    let caged = new_args(&spec(Provider::Codex, Place::MainCheckout), Path::new("/token"), None, &[]);
+    let caged = new_args(&spec(Provider::Codex, Place::MainCheckout), Path::new("/token"), None, None);
     assert!(!caged.iter().any(|a| a == auto), "Termic lets it work freely in there");
 }
 
