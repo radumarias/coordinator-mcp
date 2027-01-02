@@ -1718,3 +1718,59 @@ async fn a_coder_that_kept_its_work_can_go_on_when_its_task_is_opened_once_more(
     lead.call("merge", task).await.unwrap();
     assert!(w.main_has("half-done.rs"));
 }
+
+#[tokio::test]
+async fn termic_opens_the_lead_and_asks_about_new_git_settings_itself() {
+    let w = World::new().await;
+    let repo = w.repo.to_str().unwrap();
+    let opens = |confirmed: &str| {
+        let env = [("TERMIC_COMPANION", "1"), ("TERMIC_CONFIRMED", confirmed)];
+        // In the folder of the project, as Termic runs it.
+        let out = w.command().args(["lead", "--wait"]).envs(env).current_dir(repo).output().unwrap();
+        (out.status.code().unwrap(), String::from_utf8(out.stdout).unwrap())
+    };
+    let opened = || std::fs::read_to_string(w.dir.path().join("termic/opened")).unwrap_or_default();
+    assert_eq!(opens("").0, 0);
+    let lead = w.agent("coord-lead").await;
+    let id = lead.info["id"].as_str().unwrap().to_string();
+    assert_eq!(opened().trim(), id, "Termic shows its tab");
+    // It is there already: the same one is shown.
+    assert_eq!(opens("").0, 0);
+    assert_eq!(opened().lines().collect::<Vec<_>>(), [&id, &id]);
+
+    git(&w.repo, &["config", "filter.x.clean", "cat"]);
+    let (code, asked) = opens("");
+    assert_eq!(code, 10, "{asked}");
+    assert!(asked.contains("filter.x.clean=cat") && !asked.contains("--accept-git-settings"), "{asked}");
+    assert_eq!(opens("").0, 10, "nobody said yes yet");
+    // A yes is for what was shown, and for nothing that came since.
+    git(&w.repo, &["config", "filter.y.clean", "cat"]);
+    let (code, more) = opens(asked.trim());
+    assert_eq!(code, 10);
+    assert!(more.contains("filter.y.clean=cat"), "{more}");
+    assert_eq!(opens(more.trim()).0, 0);
+    assert_eq!(opens("").0, 0, "and it stays accepted");
+
+    // The same with no lead there: it starts only after the yes.
+    git(&w.repo, &["config", "filter.z.clean", "cat"]);
+    lead.is_archived();
+    let before = opened().lines().count();
+    let (code, asked) = opens("");
+    assert_eq!((code, opened().lines().count()), (10, before));
+    assert_eq!(opens(asked.trim()).0, 0);
+    assert_eq!(opened().lines().count(), before + 1);
+}
+
+#[tokio::test]
+async fn a_lead_can_wait_for_the_coordinator_to_start() {
+    let mut w = World::new().await;
+    w.kill_daemon();
+    let repo = w.repo.to_str().unwrap().to_string();
+    assert!(!w.coord(&["lead", "--repo", &repo]).status.success(), "without --wait it says so at once");
+    let waiting = w.command().args(["lead", "--wait", "--repo", &repo]).spawn().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(600));
+    w.start_daemon().await;
+    let out = waiting.wait_with_output().unwrap();
+    assert!(out.status.success());
+    w.agent("coord-lead").await;
+}

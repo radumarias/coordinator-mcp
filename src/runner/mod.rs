@@ -140,6 +140,8 @@ pub trait AgentRunner: Send + Sync {
     async fn stop(&self, agent: &AgentRef) -> Result<Option<AgentRef>>;
     /// Removes a stopped agent and its worktree. Its branch stays.
     async fn remove(&self, agent: &AgentRef) -> Result<()>;
+    /// Brings the agent's tab to the front.
+    async fn show(&self, agent: &str) -> Result<()>;
     /// Shows a list beside an agent for as long as `lists` is there, and passes on what the person
     /// presses in it.
     async fn panel(

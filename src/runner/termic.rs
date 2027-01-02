@@ -563,6 +563,10 @@ impl AgentRunner for TermicRunner {
         self.check(None, &strings(&["archive", &agent.id, "--yes", "--json"]), None).await.map(drop)
     }
 
+    async fn show(&self, agent: &str) -> Result<()> {
+        self.check(None, &strings(&["open", agent, "--json"]), None).await.map(drop)
+    }
+
     async fn panel(
         &self,
         beside: &str,

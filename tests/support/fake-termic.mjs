@@ -141,6 +141,9 @@ if (verb === "new" && flags["--help"]) {
   const t = find(words[0]);
   state(t.id, "inactive");
   console.log(JSON.stringify({ task_id: t.id, name: t.name, project: "p", stopped_agents: 1 }));
+} else if (verb === "open") {
+  appendFileSync(join(root, "opened"), `${find(words[0]).id}\n`);
+  console.log("{}");
 } else if (verb === "list") {
   const live = tasks().filter((t) => !t.archived);
   console.log(JSON.stringify({ tasks: live.map((t) => ({ ...summary(t), work_state: workState(t) })) }));

@@ -10,7 +10,7 @@ use coordinator_mcp::board::Board;
 use coordinator_mcp::config::{self, Config};
 use coordinator_mcp::coordinator::Coordinator;
 use coordinator_mcp::runner::termic::TermicRunner;
-use coordinator_mcp::server::{self, ADMIN_TOKEN_FILE, Decision, NewLead, Question};
+use coordinator_mcp::server::{self, ADMIN_TOKEN_FILE, Accept, Decision, LeadThere, NewLead, Question};
 use coordinator_mcp::store::{Store, create_private_dir};
 use coordinator_mcp::text::plain;
 use serde_json::Value;
@@ -43,6 +43,9 @@ enum Cmd {
         /// Go on with the repository's git settings as they are now, though they changed since the last lead.
         #[arg(long)]
         accept_git_settings: bool,
+        /// When the coordinator is still starting, wait for it.
+        #[arg(long)]
+        wait: bool,
     },
     /// Trust the folder of the reviews in Claude Code, so that it asks once and not at every review.
     Trust,
@@ -62,11 +65,12 @@ async fn main() -> Result<()> {
     let config = Config::load(&home)?;
     match Cli::parse().command {
         Cmd::Serve => serve(home, config).await,
-        Cmd::Lead { repo, target, accept_git_settings } => {
+        Cmd::Lead { repo, target, accept_git_settings, wait } => {
             let repo = repo.canonicalize().with_context(|| format!("there is no folder {}", repo.display()))?;
-            let api = Api::new(&home, &config)?;
-            println!("{}", api.post("leads", &NewLead { repo, target, accept_git_settings }).await?);
-            Ok(())
+            if wait {
+                wait_for_coordinator(&home, &config).await;
+            }
+            lead(&Api::new(&home, &config)?, repo, target, accept_git_settings).await
         }
         Cmd::Trust => trust(&home).await,
         Cmd::Status => {
@@ -76,6 +80,53 @@ async fn main() -> Result<()> {
         }
         Cmd::Approve { id } => decide(&Api::new(&home, &config)?, id, true).await,
         Cmd::Reject { id } => decide(&Api::new(&home, &config)?, id, false).await,
+    }
+}
+
+/// Termic runs `coord lead` with this set when it opens a companion for a project.
+const COMPANION: &str = "TERMIC_COMPANION";
+/// What the person said yes to there, as this program printed it.
+const CONFIRMED: &str = "TERMIC_CONFIRMED";
+/// The exit code that has Termic ask them.
+const ASKS: i32 = 10;
+const CONTINUE: &str = "\n\nRemove what isn't yours first. Continue accepts the rest.";
+
+/// Opens a repository's lead, or says what the person has to accept before.
+async fn lead(api: &Api, repo: PathBuf, target: Option<String>, accept: bool) -> Result<()> {
+    let companion = std::env::var_os(COMPANION).is_some();
+    let confirmed = std::env::var(CONFIRMED).ok().filter(|_| companion);
+    let accept = match confirmed.as_deref().and_then(|text| text.strip_suffix(CONTINUE)) {
+        _ if accept => Accept::All,
+        Some(shown) => Accept::Shown(shown.into()),
+        None => Accept::Nothing,
+    };
+    let there: LeadThere = serde_json::from_str(&api.post("leads", &NewLead { repo, target, accept }).await?)?;
+    match (there.said, there.changed) {
+        (_, Some(changed)) if companion => {
+            println!("{changed}{CONTINUE}");
+            std::process::exit(ASKS)
+        }
+        (said, Some(changed)) => {
+            let how = format!("{changed}\n\nRemove what isn't yours. To accept the rest, add --accept-git-settings.");
+            let Some(said) = said else { bail!("no new lead is started.\n\n{how}") };
+            println!("{said}\n\n{how}");
+        }
+        (said, None) => println!("{}", said.unwrap_or_default()),
+    }
+    Ok(())
+}
+
+/// Until it answers, or for as long as a first start with its download of Board may take. What is
+/// wrong after that, the command itself says.
+async fn wait_for_coordinator(home: &Path, config: &Config) {
+    let began = Instant::now();
+    while began.elapsed() < Duration::from_secs(150) {
+        if let Ok(api) = Api::new(home, config)
+            && api.get("status").await.is_ok()
+        {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
     }
 }
 

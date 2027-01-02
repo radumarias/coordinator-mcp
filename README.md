@@ -59,13 +59,32 @@ The coordinator itself pushes nothing.
 | Command | What it does |
 | --- | --- |
 | `coord serve` | Runs the coordinator, and Board if it isn't running. It never opens Termic by itself |
-| `coord lead [--repo PATH] [--target BRANCH] [--accept-git-settings]` | Opens a lead for a repository, or tells you where it is |
+| `coord lead [--repo PATH] [--target BRANCH] [--accept-git-settings] [--wait]` | Opens a lead for a repository, or shows the one that is there. `--wait` waits for a coordinator that is still starting |
 | `coord trust` | Trusts the folder of the reviews in Claude Code, once |
 | `coord status` | Shows what runs and what waits for you |
 | `coord approve N`, `coord reject N` | Answers a question outside the chat |
 
 The program asks for your approval in the lead's chat, as a form that is for you and not for the lead.
 If the chat can't show it, use `coord approve`.
+
+### From Termic, without a terminal
+
+Termic can run all of this for you. In **Settings > Companions**, add one:
+
+| Field | What to enter |
+| --- | --- |
+| Name | `Coordinator` |
+| Command | `coord serve` |
+| Open for a project | `coord lead --wait` |
+| Start with Termic | on |
+
+Termic then starts the coordinator and Board, starts them again if they fail, and stops the coordinator when you quit.
+To start a lead, open the **+** menu of a project and choose **Coordinator**. If the lead is there already, this takes you to its tab.
+When git settings of the repository changed, Termic shows them and asks you first.
+Stop a `coord serve` that runs in a terminal before you add it there, because only one can run.
+`coord trust` still needs a terminal, once.
+
+This needs the same fork of Termic as the panel.
 
 ### The panel
 
@@ -149,7 +168,7 @@ It isn't a wall against a hostile agent on your own account.
 - For the lead and the coders the sandbox covers files, not the network. They can write to their own worktree and to the repository's `.git`, not to the rest of your checkout, other worktrees or `~/.coord`. The lead works in your checkout itself.
 - They can use your keys while the key agents have them unlocked: sign anything as you, and push wherever your SSH key or git credentials can. Their own GPG setup can't export or delete your keys, but the sandbox doesn't keep them from your main GPG agent, which lets a program that asks it directly do both. A passphrase protects a key from being exported that way. Protect the branches that matter on the server.
 - They need `.git` to commit, so one that set out to could move your branches, change the hooks and settings there that your own git commands run, or read another coder's token. Protect your main branch on GitHub if that matters.
-- The coordinator itself runs git outside the sandbox. It refuses to when a git setting of the repository was added or changed since the lead was started, until you accept them: `coord lead` shows them. It doesn't notice a setting that was removed. A coder that changes them in the instant between that look and the git command gets past it, and so does one that changes a script in its worktree which your own settings already run.
+- The coordinator itself runs git outside the sandbox. It refuses to when a git setting of the repository was added or changed since the lead was started, until you accept them: `coord lead` shows them, and so does Termic when it opens the lead. It doesn't notice a setting that was removed. A coder that changes them in the instant between that look and the git command gets past it, and so does one that changes a script in its worktree which your own settings already run.
 - The lead can read its own token. One that set out to could answer the approval form with it, instead of you. The buttons in the panel and `coord approve` are out of its reach.
 - For the reviewers it covers the network too.
 - A sandboxed reviewer works in a small repository of its own, with the commit and the last 50 before the branch. It can't change your repository, and it can't read the other reviewers' folders or the rest of `~/.coord`. Files in Git LFS are only pointers there. A Claude reviewer may be able to read Claude Code's own history in `~/.claude`.

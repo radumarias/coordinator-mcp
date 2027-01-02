@@ -145,7 +145,7 @@ impl World {
         self.dir.path().join("coord")
     }
 
-    fn command(&self) -> Command {
+    pub fn command(&self) -> Command {
         let mut c = Command::new(env!("CARGO_BIN_EXE_coord"));
         c.env("COORD_HOME", self.home())
             .env("XDG_CONFIG_HOME", &self.board.config_home)

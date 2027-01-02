@@ -30,6 +30,7 @@ use crate::past;
 use crate::prompts;
 use crate::review::{ReviewFolder, Severity};
 use crate::runner::{AgentRunner, Defaults, McpAccess, Place, StartSpec};
+use crate::server::{Accept, LeadThere};
 use crate::store::Store;
 use crate::text::plain;
 use seat::Seat;
@@ -238,8 +239,8 @@ impl Coordinator {
     // Leads.
 
     /// Starts a lead for a repository, or finds the one that is already running.
-    /// `accept` has the repository's git settings stand as they are now.
-    pub async fn add_lead(&self, repo: PathBuf, target: Option<String>, accept: bool) -> Result<String> {
+    /// `accept` is about the repository's git settings as they are now.
+    pub async fn add_lead(&self, repo: PathBuf, target: Option<String>, accept: Accept) -> Result<LeadThere> {
         let _one_at_a_time = self.adding_lead.lock().await;
         let (repo, current) = git::checkout(&repo).await?;
         if let Some(target) = &target {
@@ -256,14 +257,22 @@ impl Coordinator {
         let before = known.as_ref().and_then(|l| l.git_settings.as_ref());
         let new: Vec<_> = settings.iter().filter(|s| before.is_some_and(|b| !b.contains(s))).collect();
         let new: String = new.into_iter().map(|s| format!("\n{s:?}")).collect();
-        let news = match (new.is_empty(), accept) {
-            (true, _) => String::new(),
-            (_, true) => format!("\n\nThese git settings are accepted:\n{new}"),
-            (_, false) => format!(
-                "\n\nThe repository's git settings changed since the lead was started, and an agent may have done \
-                 that:\n{new}\n\nRemove what isn't yours. To accept the rest, add --accept-git-settings."
-            ),
+        let changed = (!new.is_empty()).then(|| {
+            format!(
+                "The repository's git settings changed since the lead was started, and an agent may have done \
+                 that:\n{new}"
+            )
+        });
+        let accept = match accept {
+            Accept::Nothing => false,
+            Accept::All => true,
+            Accept::Shown(text) => changed.as_ref() == Some(&text),
         };
+        let accepted = match &changed {
+            Some(_) if accept => format!("\n\nThese git settings are accepted:\n{new}"),
+            _ => String::new(),
+        };
+        let changed = changed.filter(|_| !accept);
         if let Some(lead) = &known {
             // Without an id, the coordinator went down while Termic opened the tab.
             let agent = lead.agent.as_ref().map_or_else(|| lead_tab(lead), |a| a.id.clone());
@@ -286,12 +295,16 @@ impl Coordinator {
                 })
                 .await?;
                 let how = if found.open { "is already running" } else { "is coming back" };
-                return Ok(format!("The lead for this repository {how}, in the Termic tab {tab}.{news}"));
+                self.show(&agent).await;
+                let said = format!("The lead for this repository {how}, in the Termic tab {tab}.{accepted}");
+                return Ok(LeadThere { said: Some(said), changed });
             }
         }
         let target =
             target.or(current).context("no branch is checked out. Name the one to merge into with --target")?;
-        ensure!(accept || new.is_empty(), "no new lead is started.{news}");
+        if changed.is_some() {
+            return Ok(LeadThere { said: None, changed });
+        }
         let Defaults { sandbox, yolo } = self.runner.defaults(&repo).await?.for_worker();
         let token = new_token();
         let (lead, busy) = self
@@ -333,7 +346,7 @@ impl Coordinator {
             self.runner.remove(&agent).await?;
             bail!(NO_SANDBOX);
         }
-        let name = agent.name.clone();
+        let (id, name) = (agent.id.clone(), agent.name.clone());
         self.change(|s| {
             if let Some(l) = s.leads.iter_mut().find(|l| l.id == lead.id) {
                 l.agent = Some(agent);
@@ -341,7 +354,16 @@ impl Coordinator {
             Ok(())
         })
         .await?;
-        Ok(format!("The lead is running in the Termic tab {name}. It merges into {}.{news}", lead.target))
+        self.show(&id).await;
+        let said = format!("The lead is running in the Termic tab {name}. It merges into {}.{accepted}", lead.target);
+        Ok(LeadThere { said: Some(said), changed: None })
+    }
+
+    /// Brings a lead's tab to the front. It is there without that too.
+    async fn show(&self, agent: &str) {
+        if let Err(e) = self.runner.show(agent).await {
+            tracing::warn!("its tab didn't come to the front: {e:#}");
+        }
     }
 
     // The plan.
