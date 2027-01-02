@@ -157,6 +157,10 @@ fn carry_out(s: &mut State, action: &Action) -> Result<()> {
     Ok(())
 }
 
+fn started_text(feature: &str) -> String {
+    format!("{feature} has started. Messages arrive here when something needs you.")
+}
+
 fn lead_tab(lead: &Lead) -> String {
     format!("coord-lead-{}-{}", lead.id, lead.uid)
 }
@@ -479,6 +483,29 @@ impl Coordinator {
             .await
     }
 
+    /// Starts a plan, or nothing when the person has to be asked. A yes to a plan that merges without a
+    /// question covers those merges, so that one only they can start.
+    pub async fn start_unasked(&self, lead: &str, feature: &str) -> Option<Result<String>> {
+        let must_ask = |f: &Feature| self.config.ask_before_start || f.auto_merge && !self.config.auto_merge;
+        let target = self
+            .store
+            .read(|s| {
+                let free = owned(s, lead, feature).is_ok_and(|f| !must_ask(f));
+                free.then(|| s.lead(lead).ok().map(|l| l.target.clone())).flatten()
+            })
+            .await?;
+        let action = Action::Start { feature: feature.into(), target };
+        let started = self
+            .change(|s| {
+                s.check(&action)?;
+                // One that was asked before this was turned off.
+                s.approvals.retain(|a| !matches!(&a.action, Action::Start { feature: f, .. } if f == feature));
+                carry_out(s, &action)
+            })
+            .await;
+        Some(started.map(|()| started_text(feature)))
+    }
+
     pub async fn propose_start(&self, lead: &str, feature: &str) -> Result<Approval> {
         let (question, target) = self
             .store
@@ -632,9 +659,7 @@ impl Coordinator {
             return Ok(format!("The person said no to question {id}."));
         }
         match approval.action {
-            Action::Start { feature, .. } => {
-                Ok(format!("{feature} has started. Messages arrive here when something needs you."))
-            }
+            Action::Start { feature, .. } => Ok(started_text(&feature)),
             Action::Merge { feature, task, commit, target } => {
                 self.merge_to_the_end(approval.lead, feature, task, commit, target, true).await
             }

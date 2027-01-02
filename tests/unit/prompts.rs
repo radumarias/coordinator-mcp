@@ -27,6 +27,8 @@ fn the_lead_is_told_first_of_all_to_hand_every_change_over() {
     assert!(p.len() <= 2048, "{} characters, and the end would be lost", p.len());
     let rule = p.find("Never make a change yourself").expect("the rule");
     assert!(rule < 400, "before the steps, not at {rule}");
+    let work = p.find("setup, research").expect("that is the coder's too");
+    assert!(work < 400, "before the steps, not at {work}");
     for needle in ["draft_plan", "message_agent", "request_changes", "reopen_task", "merge", "start_reviews"] {
         assert!(p.contains(needle), "missing {needle:?} in {p}");
     }
@@ -44,7 +46,7 @@ fn a_new_lead_hears_it_in_its_first_message_too() {
         agent: None,
     };
     for busy in [false, true] {
-        assert!(prompts::lead(&lead, busy).contains("coders make every change"));
+        assert!(prompts::lead(&lead, busy).contains("coders do all of the work"));
     }
 }
 

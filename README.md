@@ -3,7 +3,7 @@
 A local program that lets one Claude chat lead other coding agents: coders, reviewers that don't see each other's work, and merges that you approve.
 
 You describe a feature to a **lead** agent.
-It answers questions itself, and hands every change over: to the task it belongs to, or in a new plan, which you approve.
+It answers questions itself, and hands every change over: to the task it belongs to, or in a new plan, which it starts right away.
 **Coders** write the code, each in its own git worktree.
 The lead decides how a finished commit is checked, the way your own instructions (`~/.claude/CLAUDE.md`) and the repository's say.
 It can look itself, or call **reviewers** from different providers: Claude, Codex and Antigravity, or the ones you choose.
@@ -16,7 +16,7 @@ When something comes up later, the lead searches the past tasks, and gives it to
 
 These rules are in the program, not in the prompts:
 
-- A plan starts only when you approve it.
+- A plan starts without a question, unless you set `ask_before_start = true`. One that merges without asking you always waits for your yes.
 - Every merge waits for your yes, and the question says how the commit was reviewed and which blocking findings are open. To go without it, see [Merging without a question](#merging-without-a-question).
 - Nothing is merged while reviews are under way, when the code changed since the coder reported it, or with uncommitted changes.
 - A review stays sealed until all are in.
@@ -51,6 +51,7 @@ coord lead
 ```
 
 A new Termic tab opens with the lead. Tell it what you want built.
+It answers questions, and gives all work to coders, also setup and research. It can't edit files, and its terminal takes only commands that look at things, such as `git log`, and `git push`. To run another command in its chat yourself, type it after a `!`.
 If you close that tab, the same command brings it back.
 Finished work is merged into the branch that is checked out, or the one you name with `--target`.
 Coders commit as you would, signed if you sign yours, and push their own branch when the work needs it. They don't ask first, unless your instructions say so. An agent in the sandbox signs with a copy of your public key from when it was started. After you renew that key, archive the lead in Termic and start it again.
@@ -142,6 +143,7 @@ listen = "127.0.0.1:4110"
 reviewers = ["claude", "codex", "antigravity"]  # who can be asked to review, at least one
 only_available_agents = false    # true leaves out reviewers that aren't installed or are off in Termic
 reviewer_isolation = "required"  # or "best-effort"
+ask_before_start = false         # true asks you before a plan starts
 auto_merge = false               # true merges without asking you, unless a blocking finding is open
 
 [board]
@@ -160,11 +162,12 @@ max_nudges = 3                   # reminders before the lead is told
 
 ## What it does and doesn't protect against
 
-It protects against mistakes: a late change, a reviewer that follows another, a lead that is too eager.
+It protects against mistakes: a late change, a reviewer that follows another, a lead that is too eager. What the lead's terminal refuses is one of these: a lead that set out to could get around it.
 It isn't a wall against a hostile agent on your own account.
 
 - Without a sandbox, an agent can do whatever you can on this machine. That includes reading sealed reviews and the coordinator's own token in `~/.coord`, and with that token it could answer your questions itself. The rest of this list is about agents in the sandbox.
 - An agent in the sandbox works without asking you for permission at each step.
+- A plan starts without asking you, so text that misleads the lead, from a web page or an issue for example, can set a coder to work. `ask_before_start = true` puts your yes before that.
 - For the lead and the coders the sandbox covers files, not the network. They can write to their own worktree and to the repository's `.git`, not to the rest of your checkout, other worktrees or `~/.coord`. The lead works in your checkout itself.
 - They can use your keys while the key agents have them unlocked: sign anything as you, and push wherever your SSH key or git credentials can. Their own GPG setup can't export or delete your keys, but the sandbox doesn't keep them from your main GPG agent, which lets a program that asks it directly do both. A passphrase protects a key from being exported that way. Protect the branches that matter on the server.
 - They need `.git` to commit, so one that set out to could move your branches, change the hooks and settings there that your own git commands run, or read another coder's token. Protect your main branch on GitHub if that matters.

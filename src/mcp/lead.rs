@@ -138,7 +138,7 @@ impl LeadTools {
         Ok(answer(self.0.draft_plan(&lead, draft).await))
     }
 
-    #[tool(description = "Ask the person to approve a drafted plan, and start its coders.")]
+    #[tool(description = "Start the coders of a drafted plan. It asks the person first where that is needed.")]
     async fn start_plan(
         &self,
         LeadId(lead): LeadId,
@@ -149,6 +149,9 @@ impl LeadTools {
     ) -> Asked {
         if let Some(done) = self.0.approved_before(&lead, &a.feature, None).await {
             return Ok(answer(Ok(done)).into());
+        }
+        if let Some(done) = self.0.start_unasked(&lead, &a.feature).await {
+            return Ok(answer(done).into());
         }
         let approval = self.0.propose_start(&lead, &a.feature).await;
         self.ask(approval, Reply(state, responses), &context).await

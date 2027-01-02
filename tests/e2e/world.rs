@@ -127,7 +127,7 @@ impl World {
         std::fs::write(
             w.home().join("config.toml"),
             format!(
-                "listen = \"127.0.0.1:{}\"\nreviewer_isolation = \"best-effort\"\n\
+                "listen = \"127.0.0.1:{}\"\nreviewer_isolation = \"best-effort\"\nask_before_start = true\n\
                  [board]\nurl = \"{}\"\nstart = false\n\
                  [termic]\ncommand = \"{}\"\n\
                  [timing]\ntick_ms = 40\nwait_secs = 1\nnudge_ms = 150\nmax_nudges = 2\n",
@@ -206,12 +206,14 @@ impl World {
         request.send().await.unwrap().status().as_u16()
     }
 
-    /// Adds a line to the settings, and starts the coordinator again.
+    /// Puts a line in the settings, in place of one for the same key, and starts the coordinator again.
     pub async fn set(&mut self, line: &str) {
         self.kill_daemon();
         let file = self.home().join("config.toml");
         let config = std::fs::read_to_string(&file).unwrap();
-        std::fs::write(&file, format!("{line}\n{config}")).unwrap();
+        let key = line.split(' ').next().unwrap();
+        let rest: String = config.lines().filter(|l| !l.starts_with(key)).map(|l| format!("{l}\n")).collect();
+        std::fs::write(&file, format!("{line}\n{rest}")).unwrap();
         self.start_daemon().await;
     }
 

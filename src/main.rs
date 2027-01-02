@@ -9,6 +9,7 @@ use clap::{Parser, Subcommand};
 use coordinator_mcp::board::Board;
 use coordinator_mcp::config::{self, Config};
 use coordinator_mcp::coordinator::Coordinator;
+use coordinator_mcp::hook;
 use coordinator_mcp::runner::termic::TermicRunner;
 use coordinator_mcp::server::{self, ADMIN_TOKEN_FILE, Accept, Decision, LeadThere, NewLead, Question};
 use coordinator_mcp::store::{Store, create_private_dir};
@@ -55,6 +56,9 @@ enum Cmd {
     Approve { id: u32 },
     /// Answer no to a question the coordinator asked.
     Reject { id: u32 },
+    /// What a lead's Claude Code asks before it acts. It reads the event from its input.
+    #[command(hide = true)]
+    Hook,
 }
 
 #[tokio::main]
@@ -65,9 +69,18 @@ async fn main() -> Result<()> {
         .with_writer(std::io::stderr)
         .with_ansi(std::io::stderr().is_terminal())
         .init();
+    let command = Cli::parse().command;
+    // It works without the rest, which may be stopped or broken.
+    if let Cmd::Hook = command {
+        if let Some(answer) = hook::answer(&std::io::read_to_string(std::io::stdin())?) {
+            println!("{answer}");
+        }
+        return Ok(());
+    }
     let home = config::home()?;
     let config = Config::load(&home)?;
-    match Cli::parse().command {
+    match command {
+        Cmd::Hook => unreachable!("answered above"),
         Cmd::Serve => serve(home, config).await,
         Cmd::Lead { repo, target, accept_git_settings, wait } => {
             let repo = repo.canonicalize().with_context(|| format!("there is no folder {}", repo.display()))?;

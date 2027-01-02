@@ -72,7 +72,12 @@ fn settings(args: &[String]) -> serde_json::Value {
 fn an_agent_that_only_leads_has_no_tools_to_edit_files() {
     let s = StartSpec { edits: false, ..spec(Provider::Claude, Place::MainCheckout) };
     let set = settings(&new_args(&s, Path::new("/token"), None, None));
-    assert_eq!(set, json!({"permissions": {"deny": ["Edit", "Write", "NotebookEdit"]}}));
+    assert_eq!(set["permissions"], json!({"deny": ["Edit", "Write", "NotebookEdit"]}));
+    // And `coord hook` sees each request and each command.
+    let hook = |event: &str| set["hooks"][event][0]["hooks"][0]["command"].as_str().unwrap().to_string();
+    assert!(hook("UserPromptSubmit").ends_with("' hook"), "{}", hook("UserPromptSubmit"));
+    assert_eq!(hook("PreToolUse"), hook("UserPromptSubmit"));
+    assert_eq!(set["hooks"]["PreToolUse"][0]["matcher"], "Bash");
 }
 
 #[test]

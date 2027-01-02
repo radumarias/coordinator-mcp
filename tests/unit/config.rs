@@ -6,6 +6,7 @@ fn defaults_are_local_and_strict() {
     assert_eq!(c.listen, "127.0.0.1:4110");
     assert_eq!(c.board.url, "http://127.0.0.1:4100/api/board");
     assert_eq!(c.reviewer_isolation, Isolation::Required);
+    assert!(!c.ask_before_start && !c.auto_merge, "a merge is what the person is asked about");
 }
 
 #[test]

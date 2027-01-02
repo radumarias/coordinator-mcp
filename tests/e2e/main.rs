@@ -3,6 +3,8 @@
 mod support;
 mod world;
 
+use std::io::Write;
+use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -1793,4 +1795,58 @@ async fn a_lead_can_wait_for_the_coordinator_to_start() {
     let out = waiting.wait_with_output().unwrap();
     assert!(out.status.success());
     w.agent("coord-lead").await;
+}
+
+#[tokio::test]
+async fn the_hook_of_a_lead_works_without_a_coordinator() {
+    let mut w = World::new().await;
+    let _lead = w.lead(Person::Approves, Protocol::Current).await;
+    let args = w.agent("coord-lead").await.info["args"].to_string();
+    assert!(args.contains("PreToolUse") && args.contains(" hook"), "{args}");
+    w.kill_daemon();
+    // Even when its settings can't be read: a hook that fails would say nothing of what is wrong.
+    std::fs::write(w.home().join("config.toml"), "broken = ").unwrap();
+    let asks = |command: &str| {
+        let input = json!({"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": command}});
+        let mut c = w.command().arg("hook").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        c.stdin.take().unwrap().write_all(input.to_string().as_bytes()).unwrap();
+        let out = c.wait_with_output().unwrap();
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap()
+    };
+    assert_eq!(asks("git log"), "");
+    assert!(asks("npm install").contains("deny"));
+}
+
+/// How it is unless the person wants to be asked: the tests above have it ask, to see the questions.
+#[tokio::test]
+async fn a_plan_starts_without_a_question_and_a_merge_still_asks() {
+    let mut w = World::new().await;
+    w.set("ask_before_start = false").await;
+    let lead = w.lead(Person::Declines, Protocol::Current).await;
+    let f = w.started(&lead, &[("api", &[])]).await;
+    let asked = || lead.chat.asked.lock().unwrap().clone();
+    let (agent, coder) = w.coder("f1-api").await;
+    assert_eq!(asked(), Vec::<String>::new());
+    let again = lead.call("start_plan", json!({"feature": f})).await.unwrap();
+    assert!(again.contains("already started"), "{again}");
+    w.report(&agent, &coder, "a.rs", "1").await;
+    assert!(lead.call("merge", json!({"feature": f, "task": "api"})).await.is_err());
+    assert_eq!(asked().len(), 1);
+    assert!(!w.main_has("a.rs"));
+}
+
+/// A yes to such a plan is a yes to its merges, so a lead must not give it to itself.
+#[tokio::test]
+async fn a_plan_that_merges_without_a_question_asks_before_it_starts() {
+    let mut w = World::new().await;
+    w.set("ask_before_start = false").await;
+    let lead = w.lead(Person::Declines, Protocol::Current).await;
+    let tasks = json!([{"key": "api", "title": "api", "instructions": "Do it."}]);
+    let plan = json!({"title": "T", "request": "r", "auto_merge": true, "tasks": tasks});
+    let f = lead.json("draft_plan", plan).await["feature"].clone();
+    assert!(lead.call("start_plan", json!({"feature": f})).await.is_err());
+    let asked = lead.chat.asked.lock().unwrap().clone();
+    assert!(asked.len() == 1 && asked[0].contains("WITHOUT asking you again"), "{asked:?}");
+    assert!(!w.agents().iter().any(|a| a.info["name"].as_str().unwrap().starts_with("f1-api")));
 }

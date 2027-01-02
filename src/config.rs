@@ -27,6 +27,8 @@ pub struct Config {
     /// Leave out reviewers that aren't enabled in Termic and installed, and refuse such coders.
     pub only_available_agents: bool,
     pub reviewer_isolation: Isolation,
+    /// Ask the person before a plan starts. A plan that merges without a question always asks.
+    pub ask_before_start: bool,
     /// Merge without asking the person, unless a blocking finding is open.
     pub auto_merge: bool,
     pub board: BoardConfig,
@@ -68,6 +70,7 @@ impl Default for Config {
             reviewers: Provider::ALL.to_vec(),
             only_available_agents: false,
             reviewer_isolation: Isolation::Required,
+            ask_before_start: false,
             auto_merge: false,
             board: BoardConfig::default(),
             termic: TermicConfig::default(),

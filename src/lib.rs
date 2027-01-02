@@ -9,6 +9,7 @@ pub mod board;
 pub mod config;
 pub mod coordinator;
 pub mod git;
+pub mod hook;
 pub mod keys;
 pub mod mcp;
 pub mod model;

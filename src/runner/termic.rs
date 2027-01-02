@@ -295,6 +295,15 @@ pub fn new_args(spec: &StartSpec, token: &Path, developer_dir: Option<&Path>, gn
             }
             if !spec.edits {
                 permissions.insert("deny".into(), json!(["Edit", "Write", "NotebookEdit"]));
+                // Without it the lead still works, and only its instructions keep it from more.
+                if let Ok(coord) = std::env::current_exe() {
+                    let hook = json!({"type": "command", "command": format!("{} hook", shell_quote(&coord.to_string_lossy()))});
+                    let hooks = json!({
+                        "UserPromptSubmit": [{"hooks": [hook]}],
+                        "PreToolUse": [{"matcher": "Bash", "hooks": [hook]}],
+                    });
+                    settings.insert("hooks".into(), hooks);
+                }
             }
             if !permissions.is_empty() {
                 settings.insert("permissions".into(), permissions.into());
