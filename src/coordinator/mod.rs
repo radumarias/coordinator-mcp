@@ -439,6 +439,21 @@ impl Coordinator {
             .await
     }
 
+    /// What to say when the person has approved this meanwhile, in the panel for example, while the chat
+    /// was still asking: the plan's start, or the merge of `task`.
+    pub async fn approved_before(&self, lead: &str, feature: &str, task: Option<&str>) -> Option<String> {
+        self.store
+            .read(|s| {
+                let f = owned(s, lead, feature).ok()?;
+                let Some(task) = task else {
+                    return (f.state == FeatureState::Running).then(|| format!("{feature} has already started."));
+                };
+                let t = f.task(task).ok().filter(|t| t.phase == Phase::Merged)?;
+                Some(format!("{task} is already merged, as {}.", t.merged.as_deref()?))
+            })
+            .await
+    }
+
     pub async fn propose_start(&self, lead: &str, feature: &str) -> Result<Approval> {
         let (question, target) = self
             .store
@@ -577,7 +592,7 @@ impl Coordinator {
             .change(|s| {
                 let asked = |a: &Approval| a.id == id && nonce.is_none_or(|n| n == a.nonce);
                 let i = s.approvals.iter().position(asked);
-                let i = i.with_context(|| format!("question {id} has changed, or isn't waiting for an answer"))?;
+                let i = i.with_context(|| format!("question {id} has changed, or was answered elsewhere"))?;
                 if approved {
                     s.check(&s.approvals[i].action)?;
                 }

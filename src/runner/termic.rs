@@ -271,7 +271,8 @@ pub fn new_args(spec: &StartSpec, token: &Path, developer_dir: Option<&Path>, gn
             Provider::Codex => {
                 let url = toml::Value::String(mcp.url.clone());
                 let helper = toml::Value::String(format!("cat {}", shell_quote(&token.to_string_lossy())));
-                for setting in [format!("url={url}"), format!("http_headers_helper={helper}")] {
+                let free = "default_tools_approval_mode=\"approve\"".to_string();
+                for setting in [format!("url={url}"), format!("http_headers_helper={helper}"), free] {
                     args.extend(["--arg=-c".into(), format!("--arg=mcp_servers.coordinator.{setting}")]);
                 }
             }
@@ -281,9 +282,19 @@ pub fn new_args(spec: &StartSpec, token: &Path, developer_dir: Option<&Path>, gn
     let variables = [("DEVELOPER_DIR", developer_dir), ("GNUPGHOME", gnupg)];
     let set: Vec<_> = variables.iter().filter_map(|(key, dir)| Some((*key, (*dir)?.to_string_lossy()))).collect();
     match spec.provider {
-        Provider::Claude if !set.is_empty() => {
-            let env: Map<_, _> = set.iter().map(|(key, dir)| (key.to_string(), json!(dir))).collect();
-            args.push(format!("--arg=--settings={}", json!({"env": env})));
+        Provider::Claude => {
+            let mut settings = Map::new();
+            if !set.is_empty() {
+                let env: Map<_, _> = set.iter().map(|(key, dir)| (key.to_string(), json!(dir))).collect();
+                settings.insert("env".into(), env.into());
+            }
+            if spec.mcp.is_some() {
+                // The coordinator asks the person itself where that is needed.
+                settings.insert("permissions".into(), json!({"allow": ["mcp__coordinator__*"]}));
+            }
+            if !settings.is_empty() {
+                args.push(format!("--arg=--settings={}", Value::from(settings)));
+            }
         }
         Provider::Codex => {
             for (key, dir) in set {

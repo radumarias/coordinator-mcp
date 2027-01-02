@@ -63,6 +63,21 @@ fn prompts_and_tokens_stay_out_of_the_process_list() {
 }
 
 #[test]
+fn nobody_is_asked_before_an_agent_calls_the_coordinator() {
+    let args = |provider| {
+        let mcp = Some(McpAccess { url: "http://127.0.0.1:4110/agent".into(), token: "t0ken".into() });
+        let s = StartSpec { mcp, sandbox: Sandbox::Off, ..spec(provider, Place::MainCheckout) };
+        new_args(&s, Path::new("/token"), Some(Path::new("/tools")), None)
+    };
+    let claude = args(Provider::Claude);
+    let set = claude.iter().find_map(|a| a.strip_prefix("--arg=--settings=")).unwrap();
+    let wanted = json!({"env": {"DEVELOPER_DIR": "/tools"}, "permissions": {"allow": ["mcp__coordinator__*"]}});
+    assert_eq!(serde_json::from_str::<serde_json::Value>(set).unwrap(), wanted);
+    let set = r#"--arg=mcp_servers.coordinator.default_tools_approval_mode="approve""#;
+    assert!(args(Provider::Codex).windows(2).any(|w| w == ["--arg=-c", set]));
+}
+
+#[test]
 fn each_provider_is_called_what_termic_calls_it() {
     for (provider, agent) in [(Provider::Claude, "claude"), (Provider::Codex, "codex"), (Provider::Antigravity, "agy")]
     {

@@ -100,6 +100,7 @@ The lead and the coders start as you have set new tasks up in Termic, for all pr
 | Any other | Termic's sandbox for files, and in there they never ask for permission. They need the network to reach the coordinator |
 
 If you turned YOLO on in Termic, they skip all permission questions without a sandbox too.
+Nobody asks you before an agent calls one of the coordinator's own tools. The coordinator still asks you itself before a plan starts and before a merge.
 A Claude agent follows your own Claude Code settings, so Auto mode is what you get unless you chose another mode there.
 Reviewers run in the full sandbox, whatever Termic is set to, because that is what keeps them apart.
 

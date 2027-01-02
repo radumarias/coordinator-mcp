@@ -486,6 +486,22 @@ async fn a_message_waits_until_termic_is_back() {
 }
 
 #[tokio::test]
+async fn a_question_answered_elsewhere_first_is_no_error_in_the_chat() {
+    let w = World::new().await;
+    let lead = w.lead(Person::Approves, Protocol::Current).await;
+    let f = w.started(&lead, &[("api", &[])]).await;
+    let again = lead.call("start_plan", json!({"feature": f})).await.unwrap();
+    assert!(again.contains("already started"), "{again}");
+    let (agent, coder) = w.coder("f1-api").await;
+    w.report(&agent, &coder, "a.rs", "1").await;
+    let merge = json!({"feature": f, "task": "api"});
+    lead.call("merge", merge.clone()).await.unwrap();
+    let again = lead.call("merge", merge).await.unwrap();
+    assert!(again.contains("already merged") && again.contains(&git(&w.repo, &["rev-parse", "main"])), "{again}");
+    assert_eq!(lead.chat.asked.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
 async fn a_question_that_no_longer_fits_is_withdrawn() {
     let w = World::new().await;
     let lead = w.lead(Person::Approves, Protocol::Current).await;

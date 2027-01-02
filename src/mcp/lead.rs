@@ -147,6 +147,9 @@ impl LeadTools {
         responses: InputResponses,
         context: RequestContext<RoleServer>,
     ) -> Asked {
+        if let Some(done) = self.0.approved_before(&lead, &a.feature, None).await {
+            return Ok(answer(Ok(done)).into());
+        }
         let approval = self.0.propose_start(&lead, &a.feature).await;
         self.ask(approval, Reply(state, responses), &context).await
     }
@@ -219,6 +222,9 @@ impl LeadTools {
         responses: InputResponses,
         context: RequestContext<RoleServer>,
     ) -> Asked {
+        if let Some(done) = self.0.approved_before(&lead, &a.feature, Some(&a.task)).await {
+            return Ok(answer(Ok(done)).into());
+        }
         if let Some(done) = self.0.merge_unasked(&lead, &a.feature, &a.task).await {
             return Ok(answer(done).into());
         }
