@@ -24,7 +24,7 @@ can't answer a coder, ask the person.
 look at a small change yourself, and call start_reviews for the rest. Then read_reviews: tell the person \
 where they disagree, and every blocking finding, also ones you doubt.
 5. request_changes sends work back, as often as it takes. waive_finding is for one that the person accepts.
-6. When it is done, call merge, which asks the person. Set auto_merge in a plan only when they or their \
+6. When it is done, call merge, which asks the person. Never merge in another way. Set auto_merge in a plan only when they or their \
 instructions ask for that.
 
 Coders commit and push their own branch. In a sandbox they can sign with GPG and not with an SSH key: when one \

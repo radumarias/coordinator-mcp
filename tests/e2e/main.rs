@@ -1748,6 +1748,8 @@ async fn termic_opens_the_lead_and_asks_about_new_git_settings_itself() {
     let (code, more) = opens(asked.trim());
     assert_eq!(code, 10);
     assert!(more.contains("filter.y.clean=cat"), "{more}");
+    // Said first, where a long list can't push them out of view.
+    assert!(more.starts_with("Remove what isn't yours first.") && more.contains("2 git setting(s)"), "{more}");
     assert_eq!(opens(more.trim()).0, 0);
     assert_eq!(opens("").0, 0, "and it stays accepted");
 

@@ -89,13 +89,14 @@ const COMPANION: &str = "TERMIC_COMPANION";
 const CONFIRMED: &str = "TERMIC_CONFIRMED";
 /// The exit code that has Termic ask them.
 const ASKS: i32 = 10;
-const CONTINUE: &str = "\n\nRemove what isn't yours first. Continue accepts the rest.";
+/// Comes first, where it is in view however long the list is.
+const CONTINUE: &str = "Remove what isn't yours first. Continue accepts all of these.\n\n";
 
 /// Opens a repository's lead, or says what the person has to accept before.
 async fn lead(api: &Api, repo: PathBuf, target: Option<String>, accept: bool) -> Result<()> {
     let companion = std::env::var_os(COMPANION).is_some();
     let confirmed = std::env::var(CONFIRMED).ok().filter(|_| companion);
-    let accept = match confirmed.as_deref().and_then(|text| text.strip_suffix(CONTINUE)) {
+    let accept = match confirmed.as_deref().and_then(|text| text.strip_prefix(CONTINUE)) {
         _ if accept => Accept::All,
         Some(shown) => Accept::Shown(shown.into()),
         None => Accept::Nothing,
@@ -103,7 +104,7 @@ async fn lead(api: &Api, repo: PathBuf, target: Option<String>, accept: bool) ->
     let there: LeadThere = serde_json::from_str(&api.post("leads", &NewLead { repo, target, accept }).await?)?;
     match (there.said, there.changed) {
         (_, Some(changed)) if companion => {
-            println!("{changed}{CONTINUE}");
+            println!("{CONTINUE}{changed}");
             std::process::exit(ASKS)
         }
         (said, Some(changed)) => {

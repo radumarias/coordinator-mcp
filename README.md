@@ -173,7 +173,7 @@ It isn't a wall against a hostile agent on your own account.
 - For the reviewers it covers the network too.
 - A sandboxed reviewer works in a small repository of its own, with the commit and the last 50 before the branch. It can't change your repository, and it can't read the other reviewers' folders or the rest of `~/.coord`. Files in Git LFS are only pointers there. A Claude reviewer may be able to read Claude Code's own history in `~/.claude`.
 - Don't restart a reviewer by hand when its tab was closed or its program ended. Termic would work out its sandbox again, from a folder the reviewer could have changed. The coordinator starts another reviewer instead.
-- Termic's sandbox leaves some of your own files writable to agents, such as `~/.gitconfig` and `~/.zshrc`. Programs named there run outside the sandbox, the next time you or the coordinator use git or you open a terminal.
+- Termic's sandbox leaves some of your own files writable to agents, such as `~/.gitconfig` and `~/.zshrc`. Programs named there run outside the sandbox, the next time you or the coordinator use git or you open a terminal. The same goes for programs in `~/.cargo/bin` and `~/.local/bin`, `coord` itself among them: when Termic runs it as a companion, it starts again without a click from you.
 - A project's archive script finds a reviewer's folder already gone, because Termic runs that script outside the sandbox.
 - Merges run none of the repository's git hooks.
 - While a tab asks you something, the coordinator types nothing into it. If a prompt opens in the instant between that look and the typing, the message can still answer it. For the coordinator's own questions, the first choice is therefore to reject.

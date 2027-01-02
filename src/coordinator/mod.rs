@@ -9,7 +9,7 @@ mod drive;
 mod panel;
 mod seat;
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -255,12 +255,14 @@ impl Coordinator {
             settings.extend(git::settings(&dir).await?);
         }
         let before = known.as_ref().and_then(|l| l.git_settings.as_ref());
-        let new: Vec<_> = settings.iter().filter(|s| before.is_some_and(|b| !b.contains(s))).collect();
+        // Each worktree lists those of the repository too.
+        let new: BTreeSet<_> = settings.iter().filter(|s| before.is_some_and(|b| !b.contains(s))).collect();
+        let count = new.len();
         let new: String = new.into_iter().map(|s| format!("\n{s:?}")).collect();
-        let changed = (!new.is_empty()).then(|| {
+        let changed = (count > 0).then(|| {
             format!(
-                "The repository's git settings changed since the lead was started, and an agent may have done \
-                 that:\n{new}"
+                "{count} git setting(s) of the repository changed since the lead was started, and an agent may have \
+                 done that:\n{new}"
             )
         });
         let accept = match accept {
