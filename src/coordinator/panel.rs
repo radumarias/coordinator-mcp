@@ -30,6 +30,8 @@ impl Coordinator {
     /// Runs for as long as the lead has an agent.
     pub(super) async fn keep_panel(self: &Arc<Self>, lead: &str) -> Result<()> {
         let mut failed = 0;
+        let mut said_closed = false;
+        let mut changes = self.store.changes();
         while let Some(agent) = self.lead_agent(lead).await {
             let began = Instant::now();
             match self.show_panel(lead, &agent).await {
@@ -42,11 +44,18 @@ impl Coordinator {
                     if began.elapsed() > self.back_off(u32::MAX) {
                         failed = 0;
                     }
-                    if failed == 0 {
+                    let closed = matches!(self.runner.find(&agent).await, Ok(None));
+                    if closed && !said_closed {
+                        tracing::info!("the tab of lead {lead} is closed. `coord lead` opens a new one");
+                    } else if !closed && failed == 0 {
                         tracing::warn!("the panel of {lead} is gone, and will be back when it can: {e:#}");
                     }
+                    said_closed = closed;
                     failed += 1;
-                    tokio::time::sleep(self.back_off(failed)).await;
+                    let another = async {
+                        while self.lead_agent(lead).await.as_ref() == Some(&agent) && changes.changed().await.is_ok() {}
+                    };
+                    let _ = tokio::time::timeout(self.back_off(failed), another).await;
                 }
             }
         }

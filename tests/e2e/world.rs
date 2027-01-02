@@ -171,6 +171,11 @@ impl World {
         eventually("the coordinator", async || token.exists().then_some(())).await;
     }
 
+    /// What the coordinator printed.
+    pub fn log(&self) -> String {
+        std::fs::read_to_string(self.dir.path().join("coord.log")).unwrap_or_default()
+    }
+
     /// Sends the coordinator a signal, such as `-TERM`.
     pub fn signal(&self, name: &str) {
         assert!(signal(name, &self.daemon.as_ref().unwrap().id().to_string()));

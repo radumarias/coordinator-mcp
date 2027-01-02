@@ -1260,6 +1260,24 @@ async fn a_new_lead_takes_the_panel_over() {
 }
 
 #[tokio::test]
+async fn a_lead_whose_tab_was_archived_is_no_fault() {
+    let w = World::new().await;
+    let _lead = w.lead(Person::Approves, Protocol::Current).await;
+    let old = w.agent("coord-lead").await;
+    old.panel("the first list", |p| p["title"] == "Coordinator").await;
+    old.is_archived();
+    std::fs::write(w.dir.path().join("termic/app-not-running"), "").unwrap();
+    eventually("the panel to end", async || w.log().contains("panel of l1").then_some(())).await;
+    std::fs::remove_file(w.dir.path().join("termic/app-not-running")).unwrap();
+    eventually("what happened", async || w.log().contains("the tab of lead l1 is closed").then_some(())).await;
+    assert!(!w.log().contains('\u{1b}'), "no colors where no terminal shows them");
+    // Said once, and the panel is beside the next lead.
+    assert!(w.coord(&["lead", "--repo", w.repo.to_str().unwrap()]).status.success());
+    w.agent("coord-lead").await.panel("the list", |p| p["title"] == "Coordinator").await;
+    assert_eq!(w.log().matches("is closed").count(), 1, "{}", w.log());
+}
+
+#[tokio::test]
 async fn the_panel_is_back_after_termic_was_closed() {
     let w = World::new().await;
     w.lead(Person::Approves, Protocol::Current).await;
