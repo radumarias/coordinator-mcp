@@ -1,6 +1,7 @@
 //! Rules, parsing and storage, with no processes and no network.
 mod config;
 mod panel;
+mod past;
 mod plan;
 mod prompts;
 mod review;

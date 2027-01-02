@@ -11,18 +11,18 @@ pub fn task(key: &str, needs: &[&str]) -> TaskDraft {
 }
 
 pub fn draft(tasks: Vec<TaskDraft>) -> PlanDraft {
-    PlanDraft { title: "Retry uploads".into(), request: "Add retry".into(), tasks }
+    PlanDraft { title: "Retry uploads".into(), request: "Add retry".into(), tasks, auto_merge: false }
 }
 
 pub fn build(d: PlanDraft) -> anyhow::Result<Feature> {
-    Feature::from_draft("f1".into(), "ab12cd".into(), "l1".into(), d, &Provider::ALL)
+    Feature::from_draft("f1".into(), "ab12cd".into(), "l1".into(), d)
 }
 
 #[test]
-fn a_plan_gets_the_reviewers_from_the_settings() {
+fn a_plan_is_written_by_claude_and_asks_before_each_merge_unless_it_says_otherwise() {
     let f = build(draft(vec![task("api", &[])])).unwrap();
-    assert_eq!(f.reviewers, vec![Provider::Claude, Provider::Codex, Provider::Antigravity]);
-    assert_eq!(f.tasks[0].coder, Provider::Claude);
+    assert_eq!((f.tasks[0].coder, f.auto_merge), (Provider::Claude, false));
+    assert!(build(PlanDraft { auto_merge: true, ..draft(vec![task("api", &[])]) }).unwrap().auto_merge);
 }
 
 #[test]

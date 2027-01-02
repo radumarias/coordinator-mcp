@@ -4,9 +4,11 @@ use std::time::Duration;
 use coordinator_mcp::model::Provider;
 use coordinator_mcp::panel::Panel;
 use coordinator_mcp::runner::termic::TermicRunner;
-use coordinator_mcp::runner::{AgentRunner, McpAccess, PanelEnd, Place, Press, Sandbox, StartSpec, WaitOutcome};
+use coordinator_mcp::runner::{
+    AgentRunner, Defaults, McpAccess, PanelEnd, Place, Press, Sandbox, StartSpec, WaitOutcome,
+};
 
-use crate::support::{eventually, fake_termic, git, repo};
+use crate::support::{commit, eventually, fake_termic, git, repo};
 
 fn runner(dir: &Path) -> TermicRunner {
     TermicRunner::new(fake_termic(), dir.join("agents")).with_env("FAKE_TERMIC_DIR", dir.join("termic"))
@@ -265,4 +267,48 @@ async fn a_token_is_not_written_through_a_link() {
     std::os::unix::fs::symlink(&mine, repo.join(".coord/.gitignore")).unwrap();
     r.start(&lead).await.unwrap();
     assert_eq!(std::fs::read_to_string(&mine).unwrap(), "mine");
+}
+
+#[tokio::test]
+async fn an_archived_agent_comes_back_with_its_branch_and_a_new_token() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = repo(dir.path());
+    let r = runner(dir.path());
+    let with_token = |token: &str| StartSpec {
+        mcp: Some(McpAccess { url: "http://127.0.0.1:1/agent".into(), token: token.into() }),
+        ..spec(&repo)
+    };
+    let a = r.start(&with_token("first")).await.unwrap();
+    commit(&a.path, "a.rs", "1");
+    r.stop(&a).await.unwrap();
+    r.remove(&a).await.unwrap();
+    assert_eq!(r.restore(&a, &with_token("second")).await.unwrap().unwrap(), a);
+    assert!(a.path.join("a.rs").exists());
+    assert!(!r.find(&a.id).await.unwrap().unwrap().open, "a message opens it");
+    assert!(std::fs::read_to_string(repo.join(".git/coord/f1-api.json")).unwrap().contains("second"));
+    r.restore(&a, &with_token("third")).await.unwrap().expect("one that is there stays");
+
+    r.remove(&a).await.unwrap();
+    std::fs::write(dir.path().join("termic/no-restore"), "").unwrap();
+    assert!(r.restore(&a, &with_token("x")).await.unwrap().is_none(), "an older Termic can't");
+}
+
+#[tokio::test]
+async fn termic_says_how_it_starts_agents_by_default() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = repo(dir.path());
+    let r = runner(dir.path());
+    r.start(&spec(&repo)).await.unwrap();
+    let file = dir.path().join("termic/defaults");
+    for (said, sandbox, yolo) in [
+        (r#"{"sandbox": "off", "yolo": true}"#, Sandbox::Off, true),
+        (r#"{"sandbox": "monitor", "yolo": false}"#, Sandbox::Watched, false),
+        (r#"{"sandbox": "enforce-fs", "yolo": false}"#, Sandbox::Files, false),
+        (r#"{"sandbox": "docker", "yolo": false}"#, Sandbox::Full, false),
+    ] {
+        std::fs::write(&file, said).unwrap();
+        assert_eq!(r.defaults(&repo).await.unwrap(), Defaults { sandbox, yolo }, "{said}");
+    }
+    std::fs::write(&file, "none").unwrap();
+    assert_eq!(r.defaults(&repo).await.unwrap().sandbox, Sandbox::Full, "an older Termic doesn't say");
 }

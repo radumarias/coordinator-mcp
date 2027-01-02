@@ -10,16 +10,20 @@ use serde_json::json;
 use support::{commit, eventually, git, signal};
 use world::{Client, Person, Protocol, World, approve, block};
 
-const LEAD_TOOLS: [&str; 10] = [
+const LEAD_TOOLS: [&str; 14] = [
     "cancel_plan",
     "draft_plan",
+    "find_tasks",
     "merge",
     "message_agent",
     "read_reviews",
     "read_thread",
+    "reopen_task",
     "request_changes",
     "start_plan",
+    "start_reviews",
     "status",
+    "stop_reviews",
     "waive_finding",
 ];
 const AGENT_TOOLS: [&str; 5] = ["ask_lead", "inbox", "post", "read_thread", "report"];
@@ -33,17 +37,12 @@ async fn from_chat_to_merge(protocol: Protocol) {
 
     let (agent, coder) = w.coder("f1-api").await;
     assert_eq!(coder.tools().await, AGENT_TOOLS);
-    assert!(agent.info["yolo"].as_bool().unwrap());
-    assert_eq!(agent.prompt().contains("--no-gpg-sign"), cfg!(target_os = "macos"));
     let c = w.finish(&agent, &coder, "retry.rs", "fn retry() {}\n").await;
 
     let reviewer = w.agent("f1-api_r1-codex").await;
     let copy = reviewer.path().join("repo");
     assert_eq!(git(&copy, &["rev-parse", "HEAD"]), c);
     assert!(copy.join(".git").is_dir(), "its sandbox gives it no way into the repository");
-    assert_eq!(agent.info["sandbox"], "enforce-fs");
-    assert_eq!(w.agent("coord-lead").await.info["sandbox"], "enforce-fs");
-    assert_eq!(reviewer.info["sandbox"], "enforce");
     let args = reviewer.info["args"].to_string();
     assert!(
         !args.contains("mcp") && !args.contains("token"),
@@ -130,13 +129,18 @@ async fn a_blocking_finding_goes_back_and_a_new_commit_gets_a_new_round() {
     w.review("f1-api", 1, "antigravity", approve(&c1, &[])).await;
     let reviews = w.reviews(&lead, &f, "api").await;
     let id = reviews["open_blocking"][0]["id"].as_str().unwrap().to_string();
-    let refused = lead.call("merge", json!({"feature": f, "task": "api"})).await.unwrap_err();
-    assert!(refused.contains(&id), "{refused}");
+    *lead.chat.person.lock().unwrap() = Person::Declines;
+    lead.call("merge", json!({"feature": f, "task": "api"})).await.unwrap_err();
+    let asked = lead.chat.asked.lock().unwrap().last().unwrap().clone();
+    assert!(asked.contains(&id) && asked.contains("zebra race"), "the person sees what is open: {asked}");
+    *lead.chat.person.lock().unwrap() = Person::Approves;
 
     lead.call("request_changes", json!({"feature": f, "task": "api"})).await.unwrap();
     agent.told("zebra race").await;
-    let same = coder.call("report", json!({"status": "done", "summary": "nothing changed"})).await.unwrap_err();
-    assert!(same.contains("new commit"), "{same}");
+    coder.call("report", json!({"status": "done", "summary": "It is right as it is"})).await.unwrap();
+    let told = w.agent("coord-lead").await.told("right as it is").await;
+    assert!(told.contains("nothing left to change") && told.contains(&format!("still open: {id}")), "{told}");
+    lead.call("request_changes", json!({"feature": f, "task": "api", "note": "It isn't"})).await.unwrap();
     let c2 = w.finish(&agent, &coder, "a.rs", "2").await;
     assert!(w.agent("f1-api_r2-codex").await.prompt().contains(&id));
     let refused = lead.call("merge", json!({"feature": f, "task": "api"})).await.unwrap_err();
@@ -608,7 +612,8 @@ async fn renaming_a_tab_changes_nothing() {
     lead.call("status", json!({})).await.expect("its token still works");
 
     let (agent, coder) = w.coder("f1-api").await;
-    let c = w.finish(&agent, &coder, "a.rs", "1").await;
+    let c = w.report(&agent, &coder, "a.rs", "1").await;
+    lead.call("start_reviews", json!({"feature": f, "task": "api"})).await.unwrap();
     let codex = w.agent("f1-api_r1-codex").await;
     codex.is_renamed("Codex looks at it");
     codex.write("REVIEW.json", &approve(&c, &[]).to_string());
@@ -951,9 +956,10 @@ async fn a_change_of_target_needs_new_reviews() {
     git(&w.repo, &["switch", "-q", "release"]);
     let lead = w.lead(Person::Approves, Protocol::Current).await;
     let refused = lead.call("merge", json!({"feature": f, "task": "api"})).await.unwrap_err();
-    assert!(refused.contains("compared it with main") && refused.contains("release"), "{refused}");
+    assert!(refused.contains("reported for main") && refused.contains("release"), "{refused}");
     lead.call("request_changes", json!({"feature": f, "task": "api", "note": "Report again"})).await.unwrap();
     coder.call("report", json!({"status": "done", "summary": "For release"})).await.unwrap();
+    lead.call("start_reviews", json!({"feature": f, "task": "api"})).await.unwrap();
     let base = git(&w.repo, &["rev-parse", "release"]);
     assert!(w.agent("f1-api_r2-codex").await.prompt().contains(&base), "they see what is new to release");
     w.all_approve("f1-api", 2, &c, &[]).await;
@@ -1166,7 +1172,8 @@ async fn the_person_approves_in_the_panel_beside_the_lead() {
     let waiver = chat.asked("Accept this blocking finding").await;
     chat.press(&waiver, "reject");
     chat.told("said no").await;
-    assert!(lead.call("merge", json!({"feature": f, "task": "api"})).await.is_err());
+    lead.call("merge", json!({"feature": f, "task": "api"})).await.unwrap();
+    chat.asked("A blocking finding is open").await;
 }
 
 #[tokio::test]
@@ -1305,9 +1312,11 @@ async fn two_reviewers_are_enough_when_the_person_says_so() {
     w.set(r#"reviewers = ["claude", "codex"]"#).await;
     let lead = w.lead(Person::Approves, Protocol::Current).await;
     let f = w.started(&lead, &[("api", &[])]).await;
-    assert!(lead.chat.asked.lock().unwrap()[0].contains("Claude, Codex review every commit"));
     let (agent, coder) = w.coder("f1-api").await;
-    let c = w.finish(&agent, &coder, "a.rs", "1").await;
+    let c = w.report(&agent, &coder, "a.rs", "1").await;
+    let other = json!({"feature": f, "task": "api", "reviewers": ["antigravity"]});
+    assert!(lead.call("start_reviews", other).await.unwrap_err().contains("The person allows: Claude, Codex"));
+    lead.call("start_reviews", json!({"feature": f, "task": "api"})).await.unwrap();
     w.review("f1-api", 1, "claude", approve(&c, &[])).await;
     assert!(lead.call("merge", json!({"feature": f, "task": "api"})).await.is_err());
     w.review("f1-api", 1, "codex", approve(&c, &[])).await;
@@ -1342,7 +1351,6 @@ async fn only_agents_that_are_there_get_work_when_the_person_says_so() {
     assert!(refused.contains("Codex") && refused.contains("api"), "{refused}");
 
     let f = w.started(&lead, &[("api", &[])]).await;
-    assert!(lead.chat.asked.lock().unwrap()[0].contains("Claude, Antigravity review every commit"));
     let (agent, coder) = w.coder("f1-api").await;
     let c = w.finish(&agent, &coder, "a.rs", "1").await;
     for provider in ["claude", "antigravity"] {
@@ -1464,4 +1472,173 @@ async fn a_second_reviewer_hears_what_is_wrong_with_its_review() {
     second.stops();
     let told = second.told("REVIEW.json").await;
     assert!(!told.contains("What was asked for"), "{told}");
+}
+
+#[tokio::test]
+async fn the_lead_may_merge_what_nobody_else_reviewed() {
+    let w = World::new().await;
+    let lead = w.lead(Person::Approves, Protocol::Current).await;
+    let f = w.started(&lead, &[("api", &[])]).await;
+    let (agent, coder) = w.coder("f1-api").await;
+    let task = json!({"feature": f, "task": "api"});
+    assert!(lead.call("start_reviews", task.clone()).await.is_err(), "nothing is reported yet");
+    let c = w.report(&agent, &coder, "a.rs", "1").await;
+    let told = w.agent("coord-lead").await.told("Changed a.rs").await;
+    assert!(told.contains(&c) && told.contains("which nobody checked"), "{told}");
+    assert_eq!(w.agents().len(), 2, "no reviewer starts by itself");
+    assert_eq!(lead.json("read_reviews", task.clone()).await["reviews"], json!([]));
+    lead.call("merge", task).await.unwrap();
+    let asked = lead.chat.asked.lock().unwrap().last().unwrap().clone();
+    assert!(asked.contains(&format!("Reviews of commit {c}: none")), "{asked}");
+    assert!(w.main_has("a.rs"));
+}
+
+#[tokio::test]
+async fn the_lead_says_who_reviews_what_and_when_it_is_enough() {
+    let w = World::new().await;
+    let lead = w.lead(Person::Approves, Protocol::Current).await;
+    let f = w.started(&lead, &[("api", &[])]).await;
+    let (agent, coder) = w.coder("f1-api").await;
+    let c = w.report(&agent, &coder, "a.rs", "1").await;
+    let task = json!({"feature": f, "task": "api"});
+    let quiet = w.connect(&w.agent("coord-lead").await, Person::CannotBeAsked, Protocol::Current).await;
+    quiet.call("merge", task.clone()).await.unwrap();
+    assert_eq!(w.questions().await.as_array().unwrap().len(), 1);
+
+    let two = json!({"feature": f, "task": "api", "reviewers": ["codex", "claude"], "brief": "Look at the locking"});
+    lead.call("start_reviews", two).await.unwrap();
+    assert_eq!(w.questions().await, json!([]), "what it said about reviews isn't so any more");
+    assert!(w.agent("f1-api_r1-claude").await.prompt().contains("Look at the locking"));
+    w.review("f1-api", 1, "codex", approve(&c, &[])).await;
+    w.on_board("f1/api/review/1/codex", "completed").await;
+    lead.call("stop_reviews", task.clone()).await.unwrap();
+    w.gone("f1-api_r1").await;
+    w.on_board("f1/api/review/1/claude", "canceled").await;
+    assert_eq!(w.reviews(&lead, &f, "api").await["reviews"].as_array().unwrap().len(), 1);
+
+    let more = json!({"feature": f, "task": "api", "reviewers": ["antigravity"]});
+    lead.call("start_reviews", more).await.unwrap();
+    w.review("f1-api", 2, "antigravity", approve(&c, &[])).await;
+    w.reviews(&lead, &f, "api").await;
+    lead.call("merge", task).await.unwrap();
+    assert!(lead.chat.asked.lock().unwrap().last().unwrap().contains(&format!("Reviews of commit {c}: 2")));
+    w.on_board("f1/api/merge", "completed").await;
+}
+
+#[tokio::test]
+async fn a_plan_approved_with_auto_merge_merges_without_a_question_unless_something_blocks() {
+    let w = World::new().await;
+    let lead = w.lead(Person::Approves, Protocol::Current).await;
+    let tasks = ["api", "ui"].map(|k| json!({"key": k, "title": k, "instructions": "Do it."}));
+    let plan = json!({"title": "T", "request": "r", "auto_merge": true, "tasks": tasks});
+    let f = lead.json("draft_plan", plan).await["feature"].clone();
+    lead.call("start_plan", json!({"feature": f})).await.unwrap();
+    let asked = || lead.chat.asked.lock().unwrap().clone();
+    assert!(asked()[0].contains("WITHOUT asking you again"), "{:?}", asked());
+
+    let (agent, coder) = w.coder("f1-api").await;
+    w.report(&agent, &coder, "a.rs", "1").await;
+    agent.write("b.rs", "x");
+    let refused = lead.call("merge", json!({"feature": f, "task": "api"})).await.unwrap_err();
+    assert!(refused.contains("uncommitted"), "{refused}");
+    std::fs::remove_file(agent.path().join("b.rs")).unwrap();
+    lead.call("merge", json!({"feature": f, "task": "api"})).await.unwrap();
+    assert!(w.main_has("a.rs"));
+    assert_eq!(asked().len(), 1);
+
+    let (agent, coder) = w.coder("f1-ui").await;
+    let c = w.finish(&agent, &coder, "ui.rs", "1").await;
+    w.review("f1-ui", 1, "codex", block(&c, "zebra race")).await;
+    for p in ["claude", "antigravity"] {
+        w.review("f1-ui", 1, p, approve(&c, &[])).await;
+    }
+    w.reviews(&lead, "f1", "ui").await;
+    *lead.chat.person.lock().unwrap() = Person::Declines;
+    assert!(lead.call("merge", json!({"feature": f, "task": "ui"})).await.is_err());
+    assert!(asked()[1].contains("zebra race"), "{:?}", asked());
+    assert!(!w.main_has("ui.rs"));
+}
+
+#[tokio::test]
+async fn the_person_can_turn_the_merge_question_off_for_good() {
+    let mut w = World::new().await;
+    w.set("auto_merge = true").await;
+    let lead = w.lead(Person::Approves, Protocol::Current).await;
+    let f = w.started(&lead, &[("api", &[])]).await;
+    let (agent, coder) = w.coder("f1-api").await;
+    w.report(&agent, &coder, "a.rs", "1").await;
+    lead.call("merge", json!({"feature": f, "task": "api"})).await.unwrap();
+    let asked = lead.chat.asked.lock().unwrap().clone();
+    assert!(asked.len() == 1 && asked[0].contains("WITHOUT asking you again"), "{asked:?}");
+}
+
+#[tokio::test]
+async fn a_merged_task_is_found_again_and_goes_back_to_the_same_coder() {
+    let w = World::new().await;
+    let lead = w.lead(Person::Approves, Protocol::Current).await;
+    let f = w.started(&lead, &[("api", &[])]).await;
+    let (agent, coder) = w.coder("f1-api").await;
+    w.report(&agent, &coder, "upload.rs", "1").await;
+    let task = json!({"feature": f, "task": "api"});
+    let again = json!({"feature": f, "task": "api", "issue": "It crashes on an empty file"});
+    assert!(lead.call("reopen_task", again.clone()).await.is_err(), "it isn't merged");
+    lead.call("merge", task.clone()).await.unwrap();
+    w.gone("f1-api").await;
+    let chat = w.agent("coord-lead").await;
+    let done = |p: &serde_json::Value| p["sections"][2]["items"][0]["tasks"][0]["task"] == agent.info["id"];
+    chat.panel("the coder's conversation", done).await;
+
+    let found = lead.json("find_tasks", json!({"query": "the file upload.rs"})).await;
+    assert_eq!((&found["tasks"][0]["feature"], &found["tasks"][0]["task"]), (&json!("f1"), &json!("api")), "{found}");
+    assert_eq!(lead.json("find_tasks", json!({"query": "zebra"})).await["tasks"], json!([]));
+
+    eventually("the old tab to be forgotten", async || lead.call("reopen_task", again.clone()).await.ok()).await;
+    let back = w.agent("f1-api").await;
+    assert_eq!(back.info["id"], agent.info["id"], "the one that knows the work");
+    let told = back.told("empty file").await;
+    let coder = w.connect(&back, Person::CannotBeAsked, Protocol::Current).await;
+    assert!(told.contains("open again") && told.contains("Do it."), "{told}");
+    w.report(&back, &coder, "upload.rs", "2").await;
+    lead.call("merge", task).await.unwrap();
+    assert_eq!(lead.chat.asked.lock().unwrap().len(), 3, "the plan, and each merge");
+    assert_eq!(git(&w.repo, &["show", "main:upload.rs"]), "2");
+    w.on_board("f1/api/merge/2", "completed").await;
+    w.gone("f1-api").await;
+}
+
+#[tokio::test]
+async fn a_task_opens_again_with_a_new_coder_when_the_old_one_cannot_come_back() {
+    let w = World::new().await;
+    let lead = w.lead(Person::Approves, Protocol::Current).await;
+    let f = w.started(&lead, &[("api", &[])]).await;
+    let (agent, coder) = w.coder("f1-api").await;
+    w.report(&agent, &coder, "a.rs", "1").await;
+    lead.call("merge", json!({"feature": f, "task": "api"})).await.unwrap();
+    w.termic_has("no-restore");
+    let again = json!({"feature": f, "task": "api", "issue": "It crashes on an empty file"});
+    eventually("the old tab to be forgotten", async || lead.call("reopen_task", again.clone()).await.ok()).await;
+    let (new, _) = w.coder("f1-api").await;
+    assert_ne!(new.info["id"], agent.info["id"]);
+    assert!(new.prompt().contains("It crashes on an empty file"), "{}", new.prompt());
+
+    lead.call("cancel_plan", json!({"feature": f})).await.unwrap();
+    w.gone("f1-api").await;
+    let status = lead.json("status", json!({})).await;
+    assert_eq!(status["features"][0]["state"], "done", "what was merged stays merged: {status}");
+}
+
+#[tokio::test]
+async fn agents_start_as_termic_is_set() {
+    let w = World::new().await;
+    std::fs::write(w.termic_has("defaults"), r#"{"sandbox": "enforce", "yolo": false}"#).unwrap();
+    let lead = w.lead(Person::Approves, Protocol::Current).await;
+    assert_eq!(w.agent("coord-lead").await.info["sandbox"], "enforce-fs", "it needs the network to reach coord");
+    std::fs::write(w.termic_has("defaults"), r#"{"sandbox": "off", "yolo": true}"#).unwrap();
+    w.started(&lead, &[("api", &[])]).await;
+    let (agent, coder) = w.coder("f1-api").await;
+    assert_eq!((&agent.info["sandbox"], &agent.info["yolo"]), (&json!("off"), &json!(true)));
+    std::fs::write(w.termic_has("defaults"), r#"{"sandbox": "monitor", "yolo": false}"#).unwrap();
+    w.finish(&agent, &coder, "a.rs", "1").await;
+    let reviewer = w.agent("f1-api_r1-codex").await;
+    assert_eq!((&reviewer.info["sandbox"], &reviewer.info["yolo"]), (&json!("monitor"), &json!(false)));
 }

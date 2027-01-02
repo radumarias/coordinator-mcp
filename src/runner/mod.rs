@@ -3,7 +3,7 @@
 
 pub mod termic;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::Result;
@@ -35,6 +35,10 @@ pub struct McpAccess {
 /// What an agent is kept from. Its files are its own folder and what its program needs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Sandbox {
+    /// Nothing.
+    Off,
+    /// Nothing, but what a sandbox would have stopped is noted.
+    Watched,
     /// Other files. It can reach the network, and so the coordinator.
     Files,
     /// Other files and the network, except what its program needs.
@@ -53,8 +57,30 @@ pub struct StartSpec {
     pub place: Place,
     pub mcp: Option<McpAccess>,
     pub sandbox: Sandbox,
-    /// Let it work without asking for permission at each step.
+    /// Let it work without asking for permission at each step. In a sandbox the runner decides that.
     pub yolo: bool,
+}
+
+/// How the person has new agents started.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Defaults {
+    pub sandbox: Sandbox,
+    pub yolo: bool,
+}
+
+impl Defaults {
+    /// For the lead and the coders, who reach the coordinator over the network.
+    pub fn for_worker(self) -> Defaults {
+        match self.sandbox {
+            Sandbox::Full => Defaults { sandbox: Sandbox::Files, ..self },
+            _ => self,
+        }
+    }
+
+    /// For a reviewer. Where there is a sandbox, it keeps them apart, whatever the person set.
+    pub fn for_reviewer(self, isolates: bool) -> Defaults {
+        if isolates { Defaults { sandbox: Sandbox::Full, yolo: false } } else { self }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,6 +118,13 @@ pub enum PanelEnd {
 #[async_trait]
 pub trait AgentRunner: Send + Sync {
     async fn start(&self, spec: &StartSpec) -> Result<AgentRef>;
+    /// Brings back an agent that was removed, in the worktree it had, with a token and keys as in
+    /// `spec`. Its conversation goes on with the next message. Nothing when it can't come back.
+    async fn restore(&self, agent: &AgentRef, spec: &StartSpec) -> Result<Option<AgentRef>>;
+    /// What the person set for new agents in this repository.
+    async fn defaults(&self, repo: &Path) -> Result<Defaults>;
+    /// Gets ready what agents that are already there need to sign and push.
+    async fn open_keys(&self, repo: &Path);
     /// The agent with this id or name, unless it was never started or is archived. A person can
     /// change its name.
     async fn find(&self, agent: &str) -> Result<Option<Found>>;

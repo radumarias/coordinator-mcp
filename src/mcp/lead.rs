@@ -18,7 +18,7 @@ use serde_json::Value;
 
 use super::{LeadId, answer};
 use crate::coordinator::Coordinator;
-use crate::model::{Approval, PlanDraft};
+use crate::model::{Approval, PlanDraft, Provider};
 use crate::prompts::LEAD_INSTRUCTIONS;
 
 type Called = Result<CallToolResult, ErrorData>;
@@ -44,6 +44,32 @@ struct TaskArgs {
     feature: String,
     /// The task's key.
     task: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct ReviewArgs {
+    feature: String,
+    task: String,
+    /// Who reviews. Leave out to ask all there are.
+    #[serde(default)]
+    reviewers: Vec<Provider>,
+    /// What they should do or look at, besides checking the commit against the task.
+    brief: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct FindArgs {
+    /// Words from the request, a file, or a commit. Leave out for the newest tasks.
+    #[serde(default)]
+    query: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct ReopenArgs {
+    feature: String,
+    task: String,
+    /// What came up, with everything the coder needs to know about it.
+    issue: String,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -145,12 +171,26 @@ impl LeadTools {
         Ok(answer(self.0.read_thread(Some(&lead), &a.feature).await))
     }
 
-    #[tool(description = "Read the reviews of a task's commit. It refuses until all of them are in.")]
+    #[tool(
+        description = "Have agents from different providers review the commit that a coder reported, each on its own. Calling it again for the same commit asks for more reviews."
+    )]
+    async fn start_reviews(&self, LeadId(lead): LeadId, Parameters(a): Parameters<ReviewArgs>) -> Called {
+        Ok(answer(self.0.start_reviews(&lead, &a.feature, &a.task, a.reviewers, a.brief).await))
+    }
+
+    #[tool(description = "Go on without the reviews of a task that aren't in yet.")]
+    async fn stop_reviews(&self, LeadId(lead): LeadId, Parameters(a): Parameters<TaskArgs>) -> Called {
+        Ok(answer(self.0.stop_reviews(&lead, &a.feature, &a.task).await))
+    }
+
+    #[tool(
+        description = "Read the reviews of a task's commit, and the findings that are open. It refuses until all reviews are in."
+    )]
     async fn read_reviews(&self, LeadId(lead): LeadId, Parameters(a): Parameters<TaskArgs>) -> Called {
         Ok(answer(self.0.read_reviews(&lead, &a.feature, &a.task).await))
     }
 
-    #[tool(description = "Send a reviewed task back to its coder with the findings to fix.")]
+    #[tool(description = "Send a reported task back to its coder, with the findings to fix and your note.")]
     async fn request_changes(&self, LeadId(lead): LeadId, Parameters(a): Parameters<ChangesArgs>) -> Called {
         Ok(answer(self.0.request_changes(&lead, &a.feature, &a.task, &a.findings, a.note.as_deref()).await))
     }
@@ -169,7 +209,7 @@ impl LeadTools {
     }
 
     #[tool(
-        description = "Ask the person to approve the merge of a reviewed task, and merge it. It refuses when a review is missing, the code changed since, or a blocking finding is open."
+        description = "Merge a reported task, once the person approves that or if they agreed to merges without a question. It refuses while reviews are under way or when the code changed since the report."
     )]
     async fn merge(
         &self,
@@ -179,8 +219,25 @@ impl LeadTools {
         responses: InputResponses,
         context: RequestContext<RoleServer>,
     ) -> Asked {
+        if let Some(done) = self.0.merge_unasked(&lead, &a.feature, &a.task).await {
+            return Ok(answer(done).into());
+        }
         let approval = self.0.propose_merge(&lead, &a.feature, &a.task).await;
         self.ask(approval, Reply(state, responses), &context).await
+    }
+
+    #[tool(
+        description = "Search everything that was planned before, to see which task something belongs to: by words, files or commits."
+    )]
+    async fn find_tasks(&self, LeadId(lead): LeadId, Parameters(a): Parameters<FindArgs>) -> Called {
+        Ok(answer(Ok(self.0.find_tasks(&lead, &a.query).await)))
+    }
+
+    #[tool(
+        description = "Give a merged task back to its coder because of something that came up since. Its worktree and its conversation come back."
+    )]
+    async fn reopen_task(&self, LeadId(lead): LeadId, Parameters(a): Parameters<ReopenArgs>) -> Called {
+        Ok(answer(self.0.reopen_task(&lead, &a.feature, &a.task, &a.issue).await))
     }
 }
 

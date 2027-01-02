@@ -22,11 +22,13 @@ pub enum Isolation {
 pub struct Config {
     /// Where the coordinator listens. Loopback only.
     pub listen: String,
-    /// Who reviews every commit.
+    /// Who can be asked to review.
     pub reviewers: Vec<Provider>,
     /// Leave out reviewers that aren't enabled in Termic and installed, and refuse such coders.
     pub only_available_agents: bool,
     pub reviewer_isolation: Isolation,
+    /// Merge without asking the person, unless a blocking finding is open.
+    pub auto_merge: bool,
     pub board: BoardConfig,
     pub termic: TermicConfig,
     pub timing: Timing,
@@ -66,6 +68,7 @@ impl Default for Config {
             reviewers: Provider::ALL.to_vec(),
             only_available_agents: false,
             reviewer_isolation: Isolation::Required,
+            auto_merge: false,
             board: BoardConfig::default(),
             termic: TermicConfig::default(),
             timing: Timing::default(),

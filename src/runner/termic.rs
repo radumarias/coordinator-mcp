@@ -14,8 +14,9 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::{mpsc, watch};
 
-use super::{AgentRunner, Found, McpAccess, PanelEnd, Place, Press, Sandbox, StartSpec, WaitOutcome};
+use super::{AgentRunner, Defaults, Found, McpAccess, PanelEnd, Place, Press, Sandbox, StartSpec, WaitOutcome};
 use crate::git;
+use crate::keys::Keys;
 use crate::model::{AgentRef, Provider};
 use crate::panel::Panel;
 use crate::store::{create_private_dir, write_private};
@@ -40,8 +41,10 @@ pub struct TermicRunner {
     /// A private folder for the files that carry tokens to agents.
     tokens: PathBuf,
     env: Vec<(OsString, OsString)>,
+    keys: Keys,
     /// Set once this Termic is known to. One that doesn't may be updated meanwhile.
     sees_questions: OnceLock<()>,
+    opens_files: OnceLock<()>,
 }
 
 struct Answer {
@@ -62,6 +65,8 @@ impl From<Output> for Answer {
 
 /// In the help of `termic send` since it looks at the screen before it types.
 const SEES_MENUS: &str = "menu on the agent's screen";
+/// In the help of `termic new` since it can open more files to one sandbox.
+const OPENS_FILES: &str = "--allow-path";
 
 /// What `termic panel` prints.
 #[derive(Deserialize)]
@@ -90,7 +95,14 @@ impl Answer {
 
 impl TermicRunner {
     pub fn new(command: impl Into<PathBuf>, tokens: impl Into<PathBuf>) -> TermicRunner {
-        TermicRunner { command: command.into(), tokens: tokens.into(), env: vec![], sees_questions: OnceLock::new() }
+        TermicRunner {
+            command: command.into(),
+            tokens: tokens.into(),
+            env: vec![],
+            keys: Keys::default(),
+            sees_questions: OnceLock::new(),
+            opens_files: OnceLock::new(),
+        }
     }
 
     pub fn with_env(mut self, key: impl AsRef<OsStr>, value: impl AsRef<OsStr>) -> TermicRunner {
@@ -158,15 +170,57 @@ impl TermicRunner {
         Ok(answer["task"].take())
     }
 
-    /// Termic's id for the project in this folder.
+    /// Whether the help of this command says so, noted in `known`.
+    async fn help_says(&self, verb: &str, what: &str, known: &OnceLock<()>) -> bool {
+        if known.get().is_none() {
+            let help = self.run(None, &strings(&[verb, "--help"]), None, COMMAND_LIMIT).await;
+            let says = |a: Answer| a.stdout.split_whitespace().collect::<Vec<_>>().join(" ").contains(what);
+            if !help.is_ok_and(says) {
+                return false;
+            }
+        }
+        known.get_or_init(|| ());
+        true
+    }
+
+    /// Writes the file that an agent reads its token from, and returns where that is.
+    async fn give_token(&self, spec: &StartSpec) -> Result<PathBuf> {
+        let Some(mcp) = &spec.mcp else { return Ok(PathBuf::new()) };
+        let file = token_place(spec).await?;
+        write_token_file(&file, &token_link(&self.tokens, &spec.name), mcp, spec)?;
+        Ok(file)
+    }
+
+    /// The files to open to this agent's sandbox, so that it signs commits as the person does.
+    async fn key_files(&self, spec: &StartSpec) -> Vec<PathBuf> {
+        // Without a sandbox it has them, and a reviewer commits nothing.
+        if !self.isolates() || spec.sandbox != Sandbox::Files {
+            return vec![];
+        }
+        let files = self.keys.open(&spec.repo).await;
+        if !files.is_empty() && !self.help_says("new", OPENS_FILES, &self.opens_files).await {
+            tracing::warn!("this Termic can't open the files that signing needs, so {} can't sign commits", spec.name);
+            return vec![];
+        }
+        files
+    }
+
+    /// Termic's id for the project in this folder. A new one gets there with its lead.
     async fn project(&self, repo: &Path) -> Result<String> {
         let answer = self.check(None, &strings(&["project", "list", "--json"]), None).await?;
         let here = |p: &&Value| {
             let root = p["root_path"].as_str().map(Path::new);
             root.is_some_and(|r| r == repo || r.canonicalize().is_ok_and(|r| r == repo))
         };
-        let project = answer["projects"].as_array().into_iter().flatten().find(here);
-        let id = project.and_then(|p| p["id"].as_str());
+        let known = answer["projects"].as_array().into_iter().flatten().find(here).cloned();
+        let project = match known {
+            Some(project) => project,
+            None => {
+                let args = ["project".into(), "add".into(), repo.to_string_lossy().into(), "--json".into()];
+                self.check(None, &args, None).await?["project"].take()
+            }
+        };
+        let id = project["id"].as_str();
         Ok(id.with_context(|| format!("Termic has no project for {}", repo.display()))?.into())
     }
 
@@ -185,7 +239,8 @@ fn strings(args: &[&str]) -> Vec<String> {
 
 /// `termic new` for this agent. The prompt goes in on standard input and the token in a file, so
 /// neither shows in the process list. `developer_dir` is where the sandbox finds git and other tools.
-pub fn new_args(spec: &StartSpec, token: &Path, developer_dir: Option<&Path>) -> Vec<String> {
+/// `files` are opened to its sandbox besides its own.
+pub fn new_args(spec: &StartSpec, token: &Path, developer_dir: Option<&Path>, files: &[PathBuf]) -> Vec<String> {
     let mut args = strings(&["new", &spec.name, "--agent", agent_id(spec.provider), "--json", "-p", "-"]);
     if spec.beside.is_none() {
         args.push("--no-group".into());
@@ -197,8 +252,15 @@ pub fn new_args(spec: &StartSpec, token: &Path, developer_dir: Option<&Path>) ->
     }
     // Said either way, because a project can have a default of its own.
     args.extend(strings(&["--sandbox", mode(spec.sandbox)]));
+    for file in files {
+        args.extend(["--allow-path".into(), file.to_string_lossy().into()]);
+    }
+    let caged = matches!(spec.sandbox, Sandbox::Files | Sandbox::Full);
     if spec.yolo {
         args.push("--yolo".into());
+    } else if !caged && spec.provider == Provider::Codex {
+        // The others begin in their own Auto mode, unless the person set something else there.
+        args.extend(strings(&["--arg=-c", "--arg=approvals_reviewer=\"auto_review\""]));
     }
     if let Some(mcp) = &spec.mcp {
         match spec.provider {
@@ -252,6 +314,8 @@ fn on_path(program: &str) -> bool {
 
 fn mode(sandbox: Sandbox) -> &'static str {
     match sandbox {
+        Sandbox::Off => "off",
+        Sandbox::Watched => "monitor",
         Sandbox::Files => "enforce-fs",
         Sandbox::Full => "enforce",
     }
@@ -330,12 +394,9 @@ fn agent_ref(task: &Value) -> Result<AgentRef> {
 #[async_trait]
 impl AgentRunner for TermicRunner {
     async fn start(&self, spec: &StartSpec) -> Result<AgentRef> {
-        let mut token = PathBuf::new();
-        if let Some(mcp) = &spec.mcp {
-            token = token_place(spec).await?;
-            write_token_file(&token, &token_link(&self.tokens, &spec.name), mcp, spec)?;
-        }
-        let mut args = new_args(spec, &token, developer_dir());
+        let token = self.give_token(spec).await?;
+        let files = self.key_files(spec).await;
+        let mut args = new_args(spec, &token, developer_dir(), &files);
         if let Place::Existing { .. } = spec.place {
             args.extend(["--project".into(), self.project(&spec.repo).await?]);
         }
@@ -346,6 +407,49 @@ impl AgentRunner for TermicRunner {
         };
         let answer = from.check(Some(&spec.repo), &args, Some(&plain(&spec.prompt))).await?;
         agent_ref(&answer["task"])
+    }
+
+    async fn restore(&self, agent: &AgentRef, spec: &StartSpec) -> Result<Option<AgentRef>> {
+        if self.find(&agent.id).await?.is_none() {
+            let a = self.run(None, &strings(&["restore", &agent.id, "--json"]), None, COMMAND_LIMIT).await?;
+            match a.code {
+                0 => {}
+                NOT_RUNNING => return Err(a.error("restore")),
+                _ => {
+                    tracing::warn!("{} can't be brought back: {}", agent.name, a.stderr.trim());
+                    return Ok(None);
+                }
+            }
+        }
+        let found = self.find(&agent.id).await?.context("Termic brought it back and doesn't have it")?;
+        self.give_token(spec).await?;
+        self.open_keys(&spec.repo).await;
+        // Its token goes by the name it was started with.
+        Ok(Some(AgentRef { name: spec.name.clone(), ..found.agent }))
+    }
+
+    async fn defaults(&self, repo: &Path) -> Result<Defaults> {
+        let args = strings(&["project", "defaults", &self.project(repo).await?, "--json"]);
+        let a = self.run(None, &args, None, COMMAND_LIMIT).await?;
+        // One that can't say starts them in its sandbox, as before it could.
+        if a.code == USAGE {
+            return Ok(Defaults { sandbox: Sandbox::Full, yolo: false });
+        }
+        ensure!(a.code == 0, a.error("project defaults"));
+        let said: Value = serde_json::from_str(&a.stdout)?;
+        let sandbox = match said["sandbox"].as_str() {
+            Some("off") => Sandbox::Off,
+            Some("monitor") => Sandbox::Watched,
+            Some("enforce-fs") => Sandbox::Files,
+            _ => Sandbox::Full,
+        };
+        Ok(Defaults { sandbox, yolo: said["yolo"] == true })
+    }
+
+    async fn open_keys(&self, repo: &Path) {
+        if self.isolates() {
+            self.keys.open(repo).await;
+        }
     }
 
     async fn find(&self, agent: &str) -> Result<Option<Found>> {
@@ -457,15 +561,7 @@ impl AgentRunner for TermicRunner {
     }
 
     async fn sees_questions(&self) -> bool {
-        if self.sees_questions.get().is_none() {
-            let help = self.run(None, &strings(&["send", "--help"]), None, COMMAND_LIMIT).await;
-            let says = |a: Answer| a.stdout.split_whitespace().collect::<Vec<_>>().join(" ").contains(SEES_MENUS);
-            if !help.is_ok_and(says) {
-                return false;
-            }
-        }
-        self.sees_questions.get_or_init(|| ());
-        true
+        self.help_says("send", SEES_MENUS, &self.sees_questions).await
     }
 
     async fn available(&self) -> Result<Vec<Provider>> {

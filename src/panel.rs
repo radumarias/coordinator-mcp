@@ -164,14 +164,19 @@ fn progress(f: &Feature, t: &Task) -> Item {
     let round = t.current_round();
     let detail = match t.phase {
         Phase::Waiting => format!("Waits for {}", t.needs.join(", ")),
+        Phase::Coding if t.merged.is_some() => {
+            format!("Open again after its merge: {}", t.reopened.last().map(String::as_str).unwrap_or_default())
+        }
         Phase::Coding if round == 1 => "The code is being written".into(),
         Phase::Coding => format!("The coder makes the changes for round {round}"),
         Phase::Reviewing => {
-            let missing = t.round().map_or(0, |r| r.missing());
-            let all = f.reviewers.len();
+            let (missing, all) = t.round().map_or((0, 0), |r| (r.missing(), r.reviews.len()));
             format!("In review, round {round}: {} of {all} in", all - missing)
         }
-        Phase::Reviewed => {
+        Phase::Reported if slots(t).next().is_none() => {
+            format!("The coder is done with round {round}. The lead decides what is next.")
+        }
+        Phase::Reported => {
             let found = match t.open_blockers().len() {
                 0 => "nothing blocking".into(),
                 1 => "1 blocking finding".into(),
@@ -185,10 +190,10 @@ fn progress(f: &Feature, t: &Task) -> Item {
         Phase::Cancelled => "Cancelled".into(),
     };
     let mut tasks = vec![];
-    if !matches!(t.phase, Phase::Waiting | Phase::Merged | Phase::Cancelled) {
+    if !matches!(t.phase, Phase::Waiting | Phase::Cancelled) {
         tasks.push(coder(t));
     }
-    if matches!(t.phase, Phase::Reviewing | Phase::Reviewed) {
+    if matches!(t.phase, Phase::Reviewing | Phase::Reported) {
         tasks.extend(slots(t).map(|slot| reviewer(t, slot)));
     }
     Item { id: format!("{}/{}", f.id, t.key), text, detail: Some(detail), tasks, ..Item::default() }
@@ -197,7 +202,8 @@ fn progress(f: &Feature, t: &Task) -> Item {
 fn finished(f: &Feature) -> Item {
     let commits: Vec<_> = f.tasks.iter().filter_map(|t| t.merged.as_deref()).map(short).collect();
     let detail = Some(format!("Merged as {}", commits.join(", ")));
-    Item { id: f.id.clone(), text: f.title.clone(), detail, ..Item::default() }
+    let tasks = f.tasks.iter().filter(|t| t.archived.is_some()).map(coder).collect();
+    Item { id: f.id.clone(), text: f.title.clone(), detail, tasks, ..Item::default() }
 }
 
 fn merged(t: &Task) -> String {
@@ -208,7 +214,7 @@ fn short(commit: &str) -> &str {
     commit.get(..7).unwrap_or(commit)
 }
 
-/// The reviewers of the current round.
+/// The reviewers of the current round, if the lead asked for any.
 fn slots(t: &Task) -> impl Iterator<Item = &ReviewSlot> {
     t.round().into_iter().flat_map(Round::by_provider)
 }
@@ -222,8 +228,12 @@ fn reviewer_label(p: Provider) -> String {
 }
 
 fn coder(t: &Task) -> Agent {
-    let status = if t.phase == Phase::Coding { at_work(&t.worker, "Coding") } else { "Finished" };
-    let task = t.worker.agent.as_ref().map(|a| a.id.clone());
+    let status = match t.phase {
+        Phase::Coding => at_work(&t.worker, "Coding"),
+        Phase::Merged => "Archived",
+        _ => "Finished",
+    };
+    let task = t.worker.agent.as_ref().or(t.archived.as_ref()).map(|a| a.id.clone());
     Agent { task, label: coder_label(t), status: status.into(), locked: false }
 }
 

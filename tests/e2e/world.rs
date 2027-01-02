@@ -342,9 +342,23 @@ impl World {
     }
 
     /// Has the coder commit a change and report it.
-    pub async fn finish(&self, agent: &Agent, coder: &Client, file: &str, text: &str) -> String {
+    pub async fn report(&self, agent: &Agent, coder: &Client, file: &str, text: &str) -> String {
         let c = commit(&agent.path(), file, text);
         coder.call("report", json!({"status": "done", "summary": format!("Changed {file}")})).await.unwrap();
+        c
+    }
+
+    /// The same, and then the lead asks everybody for a review.
+    pub async fn finish(&self, agent: &Agent, coder: &Client, file: &str, text: &str) -> String {
+        let c = self.report(agent, coder, file, text).await;
+        let lead = self.connect(&self.agent("coord-lead").await, Person::CannotBeAsked, Protocol::Current).await;
+        let features = self.saved()["features"].clone();
+        let id = &agent.info["id"];
+        for f in features.as_array().unwrap() {
+            for t in f["tasks"].as_array().unwrap().iter().filter(|t| t["worker"]["agent"]["id"] == *id) {
+                lead.call("start_reviews", json!({"feature": f["id"], "task": t["key"]})).await.unwrap();
+            }
+        }
         c
     }
 

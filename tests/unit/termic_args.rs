@@ -1,7 +1,9 @@
 use std::path::{Path, PathBuf};
 
 use coordinator_mcp::model::Provider;
-use coordinator_mcp::runner::{McpAccess, Place, Sandbox, StartSpec, termic::available_agents, termic::new_args};
+use coordinator_mcp::runner::{
+    Defaults, McpAccess, Place, Sandbox, StartSpec, termic::available_agents, termic::new_args,
+};
 use serde_json::json;
 
 fn spec(provider: Provider, place: Place) -> StartSpec {
@@ -22,7 +24,7 @@ fn spec(provider: Provider, place: Place) -> StartSpec {
 fn a_coder_gets_its_own_worktree() {
     let mut s = spec(Provider::Claude, Place::NewWorktree { base: "main".into() });
     s.yolo = true;
-    let a = new_args(&s, Path::new("/token"), None);
+    let a = new_args(&s, Path::new("/token"), None, &[]);
     assert_eq!(a[..2], ["new", "f1-api-ab12cd"]);
     for flag in ["--worktree", "--yolo", "--json", "--no-group"] {
         assert!(a.iter().any(|x| x == flag), "missing {flag}: {a:?}");
@@ -35,14 +37,14 @@ fn a_coder_gets_its_own_worktree() {
 fn a_reviewer_gets_the_prepared_worktree_and_the_sandbox() {
     let mut s = spec(Provider::Antigravity, Place::Existing { path: PathBuf::from("/wt") });
     s.sandbox = Sandbox::Full;
-    let a = new_args(&s, Path::new("/token"), None);
+    let a = new_args(&s, Path::new("/token"), None, &[]);
     assert!(a.windows(2).any(|w| w == ["--from", "/wt"]));
     assert!(a.windows(2).any(|w| w == ["--sandbox", "enforce"]));
     assert!(a.windows(2).any(|w| w == ["--agent", "agy"]));
     assert!(!a.iter().any(|x| x == "--yolo" || x == "--worktree"));
     s.beside = Some("t1".into());
     assert!(
-        !new_args(&s, Path::new("/token"), None).iter().any(|x| x == "--no-group"),
+        !new_args(&s, Path::new("/token"), None, &[]).iter().any(|x| x == "--no-group"),
         "listed with the one it belongs to"
     );
 }
@@ -52,7 +54,7 @@ fn prompts_and_tokens_stay_out_of_the_process_list() {
     for provider in [Provider::Claude, Provider::Codex] {
         let mut s = spec(provider, Place::NewWorktree { base: "main".into() });
         s.mcp = Some(McpAccess { url: "http://127.0.0.1:4110/agent".into(), token: "t0ken".into() });
-        let a = new_args(&s, Path::new("/data/o'brien.json"), None).join(" ");
+        let a = new_args(&s, Path::new("/data/o'brien.json"), None, &[]).join(" ");
         assert!(!a.contains("t0ken"), "{a}");
         assert!(!a.contains("secret prompt"), "{a}");
         assert!(a.contains("-p -"), "{a}");
@@ -64,7 +66,7 @@ fn prompts_and_tokens_stay_out_of_the_process_list() {
 fn each_provider_is_called_what_termic_calls_it() {
     for (provider, agent) in [(Provider::Claude, "claude"), (Provider::Codex, "codex"), (Provider::Antigravity, "agy")]
     {
-        let a = new_args(&spec(provider, Place::MainCheckout), Path::new("/token"), None);
+        let a = new_args(&spec(provider, Place::MainCheckout), Path::new("/token"), None, &[]);
         assert!(a.windows(2).any(|w| w == ["--agent", agent]), "{a:?}");
     }
 }
@@ -72,7 +74,7 @@ fn each_provider_is_called_what_termic_calls_it() {
 #[test]
 fn the_sandbox_gets_developer_tools_it_can_read() {
     let tools = Path::new("/Library/Developer/CommandLineTools");
-    let args = |provider| new_args(&spec(provider, Place::MainCheckout), Path::new("/token"), Some(tools));
+    let args = |provider| new_args(&spec(provider, Place::MainCheckout), Path::new("/token"), Some(tools), &[]);
     let claude = args(Provider::Claude);
     assert!(
         claude
@@ -98,4 +100,46 @@ fn an_agent_is_available_when_it_is_enabled_and_installed() {
     assert_eq!(available_agents(&agents, |program| program == "agy"), [Provider::Claude, Provider::Antigravity]);
     // Turned off in Termic is off, installed or not.
     assert!(!available_agents(&agents, |_| true).contains(&Provider::Codex));
+}
+
+#[test]
+fn a_sandbox_is_opened_for_the_files_that_signing_needs() {
+    let files = [PathBuf::from("/Users/alice/.gnupg/common.conf")];
+    let a = new_args(&spec(Provider::Claude, Place::MainCheckout), Path::new("/token"), None, &files);
+    assert!(a.windows(2).any(|w| w == ["--allow-path", "/Users/alice/.gnupg/common.conf"]), "{a:?}");
+}
+
+#[test]
+fn without_a_sandbox_an_agent_asks_as_its_own_settings_say() {
+    let free = |provider, yolo| {
+        let s = StartSpec { sandbox: Sandbox::Off, yolo, ..spec(provider, Place::MainCheckout) };
+        new_args(&s, Path::new("/token"), None, &[])
+    };
+    let claude = free(Provider::Claude, false);
+    assert!(claude.windows(2).any(|w| w == ["--sandbox", "off"]));
+    assert!(!claude.iter().any(|a| a == "--yolo" || a.contains("permission")), "its Auto mode is the default");
+    // Codex asks the person, unless it is told to have its own reviewer decide.
+    let auto = r#"--arg=approvals_reviewer="auto_review""#;
+    assert!(free(Provider::Codex, false).windows(2).any(|w| w == ["--arg=-c", auto]));
+    let yolo = free(Provider::Codex, true);
+    assert!(yolo.iter().any(|a| a == "--yolo") && !yolo.iter().any(|a| a == auto));
+    let caged = new_args(&spec(Provider::Codex, Place::MainCheckout), Path::new("/token"), None, &[]);
+    assert!(!caged.iter().any(|a| a == auto), "Termic lets it work freely in there");
+}
+
+#[test]
+fn agents_start_as_termic_is_set_and_reviewers_in_the_sandbox_where_there_is_one() {
+    let set = |sandbox| Defaults { sandbox, yolo: false };
+    for (said, lead_or_coder) in [
+        (Sandbox::Off, Sandbox::Off),
+        (Sandbox::Watched, Sandbox::Watched),
+        (Sandbox::Files, Sandbox::Files),
+        (Sandbox::Full, Sandbox::Files),
+    ] {
+        assert_eq!(set(said).for_worker().sandbox, lead_or_coder, "it reaches the coordinator over the network");
+        assert_eq!(set(said).for_reviewer(true).sandbox, Sandbox::Full);
+        assert_eq!(set(said).for_reviewer(false).sandbox, said);
+    }
+    let yolo = Defaults { sandbox: Sandbox::Off, yolo: true };
+    assert!(yolo.for_worker().yolo && !yolo.for_reviewer(true).yolo);
 }

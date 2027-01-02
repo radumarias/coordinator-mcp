@@ -3,8 +3,8 @@ use coordinator_mcp::panel::{Item, Panel, REJECT, view};
 use coordinator_mcp::review::ReviewDoc;
 use serde_json::json;
 
-use crate::plan::{draft, task};
-use crate::rounds::{C1, approve, block};
+use crate::plan::{build, draft, task};
+use crate::rounds::{self, C1, approve, block};
 
 fn agent(name: &str) -> AgentRef {
     AgentRef { id: format!("id-{name}"), name: name.into(), path: "/x".into() }
@@ -13,7 +13,7 @@ fn agent(name: &str) -> AgentRef {
 /// One lead whose feature runs, with these tasks. The first one is being written.
 fn running(tasks: &[(&str, &[&str])]) -> State {
     let drafts = tasks.iter().map(|(key, needs)| task(key, needs)).collect();
-    let mut f = Feature::from_draft("f1".into(), "ab12cd".into(), "l1".into(), draft(drafts), &Provider::ALL).unwrap();
+    let mut f = build(draft(drafts)).unwrap();
     f.state = FeatureState::Running;
     f.release_tasks();
     f.tasks[0].worker.agent = Some(agent("coder"));
@@ -44,7 +44,7 @@ fn agents(i: &Item) -> Vec<(&str, &str, bool)> {
 
 fn in_review(s: &mut State) {
     let t = &mut s.features[0].tasks[0];
-    t.open_round(C1, "main", &Provider::ALL).unwrap();
+    rounds::in_review(t, C1);
     for slot in &mut t.rounds[0].reviews {
         slot.worker.agent = Some(agent(slot.provider.slug()));
     }
@@ -111,6 +111,16 @@ fn a_running_task_says_where_it_is_and_who_works_on_it() {
         ]
     );
     assert_eq!(api.tasks[2].task.as_deref(), Some("id-codex"), "Termic can still show how it is doing");
+}
+
+#[test]
+fn work_that_nobody_reviews_waits_for_the_lead() {
+    let mut s = running(&[("api", &[])]);
+    s.features[0].tasks[0].report(C1, "main", "Added it").unwrap();
+    let p = show(&s);
+    let api = &section(&p, "Running")[0];
+    assert_eq!(api.detail.as_deref(), Some("The coder is done with round 1. The lead decides what is next."));
+    assert_eq!(agents(api), [("Claude, coder", "Finished", true)]);
 }
 
 #[test]
@@ -197,6 +207,7 @@ fn finished_work_is_listed_newest_first_and_cancelled_work_is_not() {
     let mut f = s.features.remove(0);
     f.tasks[0].phase = Phase::Merged;
     f.tasks[0].merged = Some(C1.into());
+    f.tasks[0].archived = f.tasks[0].worker.agent.take();
     f.state = FeatureState::Done;
     for n in 1..=12 {
         s.features.push(Feature { id: format!("f{n}"), title: format!("Feature {n}"), ..f.clone() });
@@ -207,6 +218,13 @@ fn finished_work_is_listed_newest_first_and_cancelled_work_is_not() {
     assert_eq!(done.len(), 10);
     assert_eq!((done[0].text.as_str(), done[0].detail.as_deref()), ("Feature 12", Some("Merged as 1111111")));
     assert!(done.iter().all(|i| i.id != "f5"));
+    assert_eq!(agents(&done[0]), [("Claude, coder", "Archived", true)], "its conversation is still there to read");
+
+    let f = s.features.last_mut().unwrap();
+    f.state = FeatureState::Running;
+    f.tasks[0].reopen("It crashes").unwrap();
+    let p = show(&s);
+    assert_eq!(section(&p, "Running")[0].detail.as_deref(), Some("Open again after its merge: It crashes"));
 }
 
 #[test]

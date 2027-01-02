@@ -43,7 +43,9 @@ for (let i = 0; i < rest.length; i++) {
 }
 const text = flags["-p"] === "-" ? readFileSync(0, "utf8") : flags["-p"];
 
-if (verb === "new") {
+if (verb === "new" && flags["--help"]) {
+  console.log("Create a task. --allow-path PATH");
+} else if (verb === "new") {
   const name = words[0];
   // Termic goes on with this even when nobody waits for the answer any more.
   while (existsSync(join(root, "slow-start"))) await sleep(25);
@@ -62,6 +64,8 @@ if (verb === "new") {
   if (flags["--worktree"]) {
     branch = `termic/${name}`;
     path = join(root, "worktrees", name);
+    // A branch from an earlier agent of that name stays.
+    while (git(process.cwd(), "branch", "--list", branch)) branch += "-2";
     git(process.cwd(), "branch", "--no-track", branch, flags["--base"]);
     git(process.cwd(), "worktree", "add", "-q", path, branch);
   }
@@ -111,8 +115,17 @@ if (verb === "new") {
     if (Date.now() > until) { console.log(JSON.stringify({ task_id: t.id, outcome: "timeout" })); process.exit(7); }
     await sleep(25);
   }
+} else if (verb === "project" && words[0] === "defaults") {
+  // The default of a Termic that nobody changed.
+  const said = existsSync(join(root, "defaults")) ? readFileSync(join(root, "defaults"), "utf8") : '{"sandbox": "off", "yolo": false}';
+  if (said === "none") fail(2, "unrecognized subcommand 'defaults'");
+  if (words[1] !== "p1") fail(1, `no project named "${words[1]}"`);
+  console.log(said);
 } else if (verb === "project") {
-  console.log(JSON.stringify({ projects: [{ id: "p1", name: "p", root_path: readFileSync(join(root, "project"), "utf8") }] }));
+  const file = join(root, "project");
+  if (words[0] === "add") writeFileSync(file, words[1]);
+  const project = existsSync(file) && { id: "p1", name: "p", root_path: readFileSync(file, "utf8") };
+  console.log(JSON.stringify(words[0] === "add" ? { project } : { projects: project ? [project] : [] }));
 } else if (verb === "agents") {
   const missing = existsSync(join(root, "missing-agents")) ? readFileSync(join(root, "missing-agents"), "utf8").split(" ") : [];
   const agents = ["claude", "codex", "agy"].map((id) => ({ id, kind: "agent", enabled: !missing.includes(id), installed: true, usable: !missing.includes(id) }));
@@ -143,6 +156,13 @@ if (verb === "new") {
   }
   save({ ...t, archived: true });
   console.log(JSON.stringify({ task_id: t.id, name: t.name, project: "p", killed_agents: 1 }));
+} else if (verb === "restore") {
+  if (existsSync(join(root, "no-restore"))) fail(2, "unrecognized subcommand 'restore'");
+  const t = tasks().find((t) => t.archived && t.id === words[0]) ?? fail(1, `no archived task "${words[0]}"`);
+  git(t.repo, "worktree", "add", "-q", t.path, t.branch);
+  state(t.id, "inactive");
+  save({ ...t, archived: false });
+  console.log(JSON.stringify({ task_id: t.id, name: t.name, project: "p", path: t.path }));
 } else if (verb === "panel") {
   if (!flags["--help"]) appendFileSync(join(root, "panel-tries"), "x");
   // As an older Termic answers.

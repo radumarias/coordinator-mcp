@@ -5,4 +5,5 @@ mod support;
 
 mod board;
 mod git;
+mod keys;
 mod termic;

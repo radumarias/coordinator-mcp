@@ -103,6 +103,23 @@ fn is_harmless(key: &str) -> bool {
     }
 }
 
+/// Whether the person has commits here signed.
+async fn signs(repo: &Path) -> Result<bool> {
+    Ok(git(repo, &["config", "--type=bool", "--default=false", "--get", "commit.gpgsign"]).await? == "true")
+}
+
+/// The same, with GPG.
+pub async fn signs_with_gpg(repo: &Path) -> bool {
+    let format = git(repo, &["config", "--default=openpgp", "--get", "gpg.format"]).await;
+    format.is_ok_and(|f| f == "openpgp") && signs(repo).await.unwrap_or(false)
+}
+
+/// The files that differ between two commits.
+pub async fn changed_files(repo: &Path, from: &str, to: &str) -> Result<Vec<String>> {
+    let list = git(repo, &["diff", "--name-only", "--no-renames", "-z", from, to]).await?;
+    Ok(list.split('\0').filter(|f| !f.is_empty()).map(Into::into).collect())
+}
+
 pub async fn head(dir: &Path) -> Result<String> {
     git(dir, &["rev-parse", "HEAD"]).await
 }
@@ -289,7 +306,7 @@ async fn merge_commit(repo: &Path, target: &str, commit: &str, message: &str) ->
     }
     let mut args = vec!["commit-tree", tree, "-p", target, "-p", commit, "-m", message];
     // Unlike `git merge`, this signs only when it is told to.
-    if git(repo, &["config", "--type=bool", "--default=false", "--get", "commit.gpgsign"]).await? == "true" {
+    if signs(repo).await? {
         args.push("-S");
     }
     Ok(git(repo, &args).await?)

@@ -16,7 +16,7 @@ use crate::model::{
 };
 use crate::prompts;
 use crate::review::{Answer, ReviewFolder};
-use crate::runner::{McpAccess, Place, StartSpec, WaitOutcome};
+use crate::runner::{Defaults, McpAccess, Place, StartSpec, WaitOutcome};
 
 /// How long to pause before an idle agent is looked at again, or a failed step is repeated.
 const PAUSE: Duration = Duration::from_secs(5);
@@ -96,6 +96,8 @@ fn jobs(s: &State, retry_ms: u64) -> Vec<Job> {
 impl Coordinator {
     /// Runs until the program ends.
     pub async fn run(self: Arc<Self>) {
+        let this = self.clone();
+        tokio::spawn(async move { this.open_keys().await });
         loop {
             if let Err(e) = self.tick().await {
                 tracing::error!("{e:#}");
@@ -105,6 +107,13 @@ impl Coordinator {
                 () = pause => {}
                 () = self.wake.notified() => {}
             }
+        }
+    }
+
+    /// The key agents may have ended since the agents here were started.
+    async fn open_keys(&self) {
+        for repo in self.store.read(|s| s.leads.iter().map(|l| l.repo.clone()).collect::<Vec<_>>()).await {
+            self.runner.open_keys(&repo).await;
         }
     }
 
@@ -183,6 +192,13 @@ impl Coordinator {
                 };
                 match started {
                     Ok(agent) => {
+                        // One that came back wasn't started with a prompt.
+                        let again = t.archived.is_some() && worker.prompt.is_none() && seat.reviewer.is_none();
+                        if again {
+                            let text = prompts::reopened(f, t, &lead.target);
+                            s.tell(Recipient::Coder(agent.clone()), text);
+                        }
+                        let Some(worker) = seat.find_mut(s) else { return Ok(()) };
                         worker.agent = Some(agent);
                         // Why the one before it is gone, until this one is at work.
                         let attention = worker.watch.attention.take().filter(|_| worker.replaced > 0);
@@ -204,14 +220,25 @@ impl Coordinator {
     }
 
     async fn try_start(&self, seat: &Seat, f: &Feature, t: &Task, lead: &Lead, name: &str) -> Result<AgentRef> {
+        let defaults = self.runner.defaults(&lead.repo).await?;
+        let how = match seat.reviewer {
+            None => defaults.for_worker(),
+            Some(_) => defaults.for_reviewer(self.runner.isolates()),
+        };
         // It may be there already, if the coordinator went down just after starting it.
         let agent = match self.runner.find(name).await? {
             Some(found) => found.agent,
             None => {
                 let spec = match seat.reviewer {
-                    None => self.coder_spec(name.into(), f, t, lead).await?,
-                    Some(provider) => self.reviewer_spec(name.into(), f, t, lead, provider).await?,
+                    None => self.coder_spec(name.into(), how, f, t, lead).await?,
+                    Some(provider) => self.reviewer_spec(name.into(), how, f, t, lead, provider).await?,
                 };
+                if let Some(before) = t.archived.as_ref().filter(|_| seat.reviewer.is_none())
+                    && let Some(agent) = self.runner.restore(before, &spec).await?
+                {
+                    // In the sandbox it was started with.
+                    return Ok(agent);
+                }
                 self.store
                     .update(|s| {
                         if let Some(worker) = seat.find_mut(s) {
@@ -224,7 +251,7 @@ impl Coordinator {
             }
         };
         // When Termic doesn't answer this, the agent stays, and the next try finds it.
-        if !self.runner.is_sandboxed(&agent, seat.sandbox()).await? {
+        if !self.runner.is_sandboxed(&agent, how.sandbox).await? {
             self.put_away(&agent, seat.reviewer.map(|_| lead.repo.as_path()), &lead.id).await?;
             bail!(super::NO_SANDBOX);
         }
@@ -255,7 +282,7 @@ impl Coordinator {
         Ok(())
     }
 
-    async fn coder_spec(&self, name: String, f: &Feature, t: &Task, lead: &Lead) -> Result<StartSpec> {
+    async fn coder_spec(&self, name: String, how: Defaults, f: &Feature, t: &Task, lead: &Lead) -> Result<StartSpec> {
         // Termic makes the worktree outside the sandbox.
         self.check_git_settings(&lead.id, &lead.repo).await?;
         let token = new_token();
@@ -271,17 +298,18 @@ impl Coordinator {
             repo: lead.repo.clone(),
             provider: t.coder,
             beside: lead.agent.as_ref().map(|a| a.id.clone()),
-            prompt: prompts::coder(f, t, self.runner.isolates()),
+            prompt: prompts::coder(f, t),
             place: Place::NewWorktree { base: git::clear_name(&lead.repo, &lead.target).await? },
             mcp: Some(McpAccess { url: format!("{}/agent", self.config.url()), token }),
-            sandbox: Seat::coder(f, t).sandbox(),
-            yolo: true,
+            sandbox: how.sandbox,
+            yolo: how.yolo,
         })
     }
 
     async fn reviewer_spec(
         &self,
         name: String,
+        how: Defaults,
         f: &Feature,
         t: &Task,
         lead: &Lead,
@@ -301,8 +329,8 @@ impl Coordinator {
             prompt: prompts::reviewer(f, t, &base, &path),
             place: Place::Existing { path },
             mcp: None,
-            sandbox: Seat::reviewer(f, t, provider).sandbox(),
-            yolo: true,
+            sandbox: how.sandbox,
+            yolo: how.yolo,
         })
     }
 
@@ -427,8 +455,9 @@ impl Coordinator {
             s.retire(&lead, gone, true);
             if unbegun {
                 let why = format!(
-                    "ended before it began. Check that {provider} is installed and signed in. To leave it out of new \
-                     plans, set `reviewers` in config.toml and restart coord serve"
+                    "ended before it began. Check that {provider} is installed and signed in. To go on \
+                     without it, call stop_reviews. To leave it out of all reviews, set `reviewers` in config.toml \
+                     and restart coord serve"
                 );
                 return set_attention(s, seat, Some(why));
             }
@@ -496,7 +525,7 @@ impl Coordinator {
                     s.retire(&f.lead, agent, true);
                 }
                 board_view::reviewed(s, seat);
-                if t.phase == Phase::Reviewed {
+                if t.phase == Phase::Reported {
                     board_view::opened(s, &f, &t)?;
                     s.tell_lead(&f.lead, prompts::reviews_are_in(&f, &t));
                 }
