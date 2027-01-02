@@ -59,6 +59,8 @@ pub struct StartSpec {
     pub sandbox: Sandbox,
     /// Let it work without asking for permission at each step. In a sandbox the runner decides that.
     pub yolo: bool,
+    /// Whether it gets tools to edit files. Only Claude can go without them.
+    pub edits: bool,
 }
 
 /// How the person has new agents started.

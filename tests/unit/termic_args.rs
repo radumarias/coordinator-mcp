@@ -17,6 +17,7 @@ fn spec(provider: Provider, place: Place) -> StartSpec {
         mcp: None,
         sandbox: Sandbox::Files,
         yolo: false,
+        edits: true,
     }
 }
 
@@ -62,6 +63,18 @@ fn prompts_and_tokens_stay_out_of_the_process_list() {
     }
 }
 
+fn settings(args: &[String]) -> serde_json::Value {
+    let set = args.iter().find_map(|a| a.strip_prefix("--arg=--settings=")).unwrap();
+    serde_json::from_str(set).unwrap()
+}
+
+#[test]
+fn an_agent_that_only_leads_has_no_tools_to_edit_files() {
+    let s = StartSpec { edits: false, ..spec(Provider::Claude, Place::MainCheckout) };
+    let set = settings(&new_args(&s, Path::new("/token"), None, None));
+    assert_eq!(set, json!({"permissions": {"deny": ["Edit", "Write", "NotebookEdit"]}}));
+}
+
 #[test]
 fn nobody_is_asked_before_an_agent_calls_the_coordinator() {
     let args = |provider| {
@@ -69,10 +82,8 @@ fn nobody_is_asked_before_an_agent_calls_the_coordinator() {
         let s = StartSpec { mcp, sandbox: Sandbox::Off, ..spec(provider, Place::MainCheckout) };
         new_args(&s, Path::new("/token"), Some(Path::new("/tools")), None)
     };
-    let claude = args(Provider::Claude);
-    let set = claude.iter().find_map(|a| a.strip_prefix("--arg=--settings=")).unwrap();
     let wanted = json!({"env": {"DEVELOPER_DIR": "/tools"}, "permissions": {"allow": ["mcp__coordinator__*"]}});
-    assert_eq!(serde_json::from_str::<serde_json::Value>(set).unwrap(), wanted);
+    assert_eq!(settings(&args(Provider::Claude)), wanted);
     let set = r#"--arg=mcp_servers.coordinator.default_tools_approval_mode="approve""#;
     assert!(args(Provider::Codex).windows(2).any(|w| w == ["--arg=-c", set]));
 }

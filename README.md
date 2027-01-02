@@ -3,7 +3,7 @@
 A local program that lets one Claude chat lead other coding agents: coders, reviewers that don't see each other's work, and merges that you approve.
 
 You describe a feature to a **lead** agent.
-It drafts a plan, and you approve it.
+It answers questions itself, and hands every change over: to the task it belongs to, or in a new plan, which you approve.
 **Coders** write the code, each in its own git worktree.
 The lead decides how a finished commit is checked, the way your own instructions (`~/.claude/CLAUDE.md`) and the repository's say.
 It can look itself, or call **reviewers** from different providers: Claude, Codex and Antigravity, or the ones you choose.

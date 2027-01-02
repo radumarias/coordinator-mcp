@@ -25,6 +25,7 @@ fn spec(repo: &Path) -> StartSpec {
         mcp: None,
         sandbox: Sandbox::Files,
         yolo: true,
+        edits: true,
     }
 }
 

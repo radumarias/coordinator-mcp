@@ -21,6 +21,34 @@ fn the_coder_is_told_to_commit_report_and_who_else_is_there() {
 }
 
 #[test]
+fn the_lead_is_told_first_of_all_to_hand_every_change_over() {
+    let p = prompts::LEAD_INSTRUCTIONS;
+    // Claude Code cuts what a server says about itself, older versions after 2048 characters.
+    assert!(p.len() <= 2048, "{} characters, and the end would be lost", p.len());
+    let rule = p.find("Never make a change yourself").expect("the rule");
+    assert!(rule < 400, "before the steps, not at {rule}");
+    for needle in ["draft_plan", "message_agent", "request_changes", "reopen_task", "merge", "start_reviews"] {
+        assert!(p.contains(needle), "missing {needle:?} in {p}");
+    }
+}
+
+#[test]
+fn a_new_lead_hears_it_in_its_first_message_too() {
+    let lead = coordinator_mcp::model::Lead {
+        id: "l1".into(),
+        uid: "u".into(),
+        repo: "/repo".into(),
+        target: "main".into(),
+        token_sha: String::new(),
+        git_settings: None,
+        agent: None,
+    };
+    for busy in [false, true] {
+        assert!(prompts::lead(&lead, busy).contains("coders make every change"));
+    }
+}
+
+#[test]
 fn the_reviewer_sees_the_commit_and_the_file_format_but_no_other_provider() {
     let f = feature();
     let mut t = f.tasks[0].clone();

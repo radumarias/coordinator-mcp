@@ -311,6 +311,7 @@ impl Coordinator {
             mcp: Some(McpAccess { url: format!("{}/agent", self.config.url()), token }),
             sandbox: how.sandbox,
             yolo: how.yolo,
+            edits: true,
         })
     }
 
@@ -339,6 +340,7 @@ impl Coordinator {
             mcp: None,
             sandbox: how.sandbox,
             yolo: how.yolo,
+            edits: true,
         })
     }
 

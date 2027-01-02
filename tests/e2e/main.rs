@@ -37,6 +37,9 @@ async fn from_chat_to_merge(protocol: Protocol) {
 
     let (agent, coder) = w.coder("f1-api").await;
     assert_eq!(coder.tools().await, AGENT_TOOLS);
+    let cannot_edit = |a: &world::Agent| a.info["args"].to_string().contains("NotebookEdit");
+    assert!(cannot_edit(&w.agent("coord-lead").await), "the lead hands changes over");
+    assert!(!cannot_edit(&agent));
     let c = w.finish(&agent, &coder, "retry.rs", "fn retry() {}\n").await;
 
     let reviewer = w.agent("f1-api_r1-codex").await;

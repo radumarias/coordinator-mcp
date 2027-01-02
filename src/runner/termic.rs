@@ -288,9 +288,16 @@ pub fn new_args(spec: &StartSpec, token: &Path, developer_dir: Option<&Path>, gn
                 let env: Map<_, _> = set.iter().map(|(key, dir)| (key.to_string(), json!(dir))).collect();
                 settings.insert("env".into(), env.into());
             }
+            let mut permissions = Map::new();
             if spec.mcp.is_some() {
                 // The coordinator asks the person itself where that is needed.
-                settings.insert("permissions".into(), json!({"allow": ["mcp__coordinator__*"]}));
+                permissions.insert("allow".into(), json!(["mcp__coordinator__*"]));
+            }
+            if !spec.edits {
+                permissions.insert("deny".into(), json!(["Edit", "Write", "NotebookEdit"]));
+            }
+            if !permissions.is_empty() {
+                settings.insert("permissions".into(), permissions.into());
             }
             if !settings.is_empty() {
                 args.push(format!("--arg=--settings={}", Value::from(settings)));

@@ -325,6 +325,7 @@ impl Coordinator {
                 mcp: Some(McpAccess { url: format!("{}/lead", self.config.url()), token }),
                 sandbox,
                 yolo,
+                edits: false,
             })
             .await?;
         if !self.runner.is_sandboxed(&agent, sandbox).await? {

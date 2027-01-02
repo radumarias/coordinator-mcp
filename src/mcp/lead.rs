@@ -164,7 +164,7 @@ impl LeadTools {
         Ok(answer(Ok(self.0.status(Some(&lead)).await)))
     }
 
-    #[tool(description = "Answer a coder, or a reviewer that asked something.")]
+    #[tool(description = "Answer a coder or a reviewer that asked something, or tell a coder at work something new.")]
     async fn message_agent(&self, LeadId(lead): LeadId, Parameters(a): Parameters<MessageArgs>) -> Called {
         Ok(answer(self.0.message_agent(&lead, &a.feature, &a.agent, &a.text).await))
     }
