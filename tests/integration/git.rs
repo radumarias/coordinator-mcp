@@ -100,14 +100,16 @@ async fn a_reviewer_gets_a_repository_of_its_own() {
     let (repo, c) = two_branches(dir.path());
     let base = git(&repo, &["merge-base", "main", &c]);
     let place = dir.path().join("review");
-    let at = git::add_review_copy(&repo, &place, &c, &base).await.unwrap();
-    assert_eq!(at, place.join("review"), "in a folder of its own, that a sandboxed reviewer can't make again");
+    let folder = git::add_review_copy(&repo, &place, &c, &base).await.unwrap();
+    assert_eq!(folder, place.join("review"), "in a folder of its own, that a sandboxed reviewer can't make again");
+    assert!(!folder.join(".git").exists(), "or each agent asks whether to trust it");
+    let at = folder.join("repo");
     assert_eq!(git(&at, &["rev-parse", "HEAD"]), c);
     assert_eq!(git(&at, &["diff", "--name-only", &base, &c]), "a.txt");
     assert_eq!(git(&at, &["status", "--porcelain"]), "");
     assert!(at.join(".git").is_dir(), "it doesn't point into the repository");
     let listed = git(&repo, &["worktree", "list", "--porcelain"]);
-    assert!(listed.contains(at.canonicalize().unwrap().to_str().unwrap()), "Termic opens only listed worktrees");
+    assert!(listed.contains(folder.canonicalize().unwrap().to_str().unwrap()), "Termic opens only listed worktrees");
 
     // Nothing it does there reaches the repository.
     git(&at, &["config", "core.hooksPath", "/evil"]);
@@ -116,8 +118,6 @@ async fn a_reviewer_gets_a_repository_of_its_own() {
     assert!(!dir.path().join("repo/.git/worktrees/review/logs/HEAD.lock").exists());
     git(&repo, &["fsck", "--strict"]);
 
-    git(&repo, &["worktree", "prune", "--expire", "now"]);
-    std::fs::rename(at.join(".git"), at.join("moved")).unwrap();
     git(&repo, &["worktree", "prune", "--expire", "now"]);
     assert_eq!(git(&repo, &["worktree", "list"]).lines().count(), 2, "Termic prunes while others are being made");
 
@@ -147,7 +147,7 @@ async fn a_long_branch_comes_with_all_its_commits() {
         git(&repo, &["commit", "-q", "--allow-empty", "-m", &n.to_string()]);
     }
     let c = commit(&repo, "c.txt", "3");
-    let at = git::add_review_copy(&repo, &dir.path().join("review"), &c, &base).await.unwrap();
+    let at = git::add_review_copy(&repo, &dir.path().join("review"), &c, &base).await.unwrap().join("repo");
     assert_eq!(git(&at, &["diff", "--name-only", &base, &c]), "c.txt");
 }
 
@@ -229,7 +229,7 @@ async fn a_reviewer_gets_everything_from_a_partial_clone() {
     git(&partial, &["config", "user.email", "test@example.com"]);
     git(&partial, &["config", "commit.gpgsign", "false"]);
     let c = commit(&partial, "a.txt", "1");
-    let at = git::add_review_copy(&partial, &dir.path().join("review"), &c, &base).await.unwrap();
+    let at = git::add_review_copy(&partial, &dir.path().join("review"), &c, &base).await.unwrap().join("repo");
     assert_eq!(git(&at, &["show", "HEAD~2:README.md"]), "hello", "older files come too");
 }
 
@@ -285,4 +285,70 @@ async fn a_reviewer_is_taken_off_the_list_when_a_link_leads_to_its_folder() {
     git::add_review_copy(&repo, &place, &c, &c).await.unwrap();
     git::remove_review_copy(&repo, &place).await.unwrap();
     assert_eq!(git(&repo, &["worktree", "list"]).lines().count(), 1);
+}
+
+#[tokio::test]
+async fn settings_that_can_change_what_git_does_are_listed() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = repo(dir.path());
+    let before = git::settings(&repo).await.unwrap();
+    let harmless = [
+        ("submodule.s.url", "git@example.com:s"),
+        ("submodule.s.active", "true"),
+        ("remote.origin.gh-resolved", "base"),
+        ("branch.main.remote", "origin"),
+        ("remote.a.b.url", "git@example.com:a/b"),
+        ("lfs.repositoryformatversion", "0"),
+        ("lfs.https://example.com/a.git/info/lfs.access", "basic"),
+    ];
+    for (key, value) in harmless {
+        git(&repo, &["config", key, value]);
+        assert_eq!(git::settings(&repo).await.unwrap(), before, "{key}");
+    }
+    let elsewhere = dir.path().join("more");
+    std::fs::write(&elsewhere, "[merge \"m\"]\n driver = run me\n").unwrap();
+    let settings = [
+        ("filter.x.y.clean", "a\nb"),
+        // Merges are made in this name.
+        ("user.name", "someone else"),
+        ("submodule.s.update", "!run"),
+        ("gpg.ssh.defaultKeyCommand", "k"),
+        ("gc.recentObjectsHook", "h"),
+        ("hook.h.command", "h"),
+        ("core.sshCommand", "c"),
+        ("remote.r.uploadpack", "u"),
+        ("lfs.extension.e.clean", "e"),
+        ("lfs.customtransfer.t.path", "p"),
+        ("lfs.standalonetransferagent", "t"),
+        ("include.path", elsewhere.to_str().unwrap()),
+    ];
+    for (key, value) in settings {
+        let known = git::settings(&repo).await.unwrap();
+        git(&repo, &["config", key, value]);
+        let now = git::settings(&repo).await.unwrap();
+        assert!(now.iter().any(|s| !known.contains(s)), "{key}: {now:?}");
+    }
+    assert!(git::settings(&repo).await.unwrap().iter().any(|s| s.starts_with("merge.m.driver=")));
+
+    // Git runs these when a worktree is made. Others only when somebody commits or pushes.
+    let known = git::settings(&repo).await.unwrap();
+    let hooks = repo.join(".git/hooks");
+    std::fs::create_dir_all(&hooks).unwrap();
+    std::fs::write(hooks.join("pre-push"), "x").unwrap();
+    assert_eq!(git::settings(&repo).await.unwrap(), known);
+    std::fs::write(hooks.join("post-checkout"), "x").unwrap();
+    let one = git::settings(&repo).await.unwrap();
+    std::fs::write(hooks.join("post-checkout"), "y").unwrap();
+    let other = git::settings(&repo).await.unwrap();
+    assert!(known.len() < one.len() && one != other, "{other:?}");
+}
+
+#[tokio::test]
+async fn a_checkout_that_git_was_told_is_elsewhere_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = repo(dir.path());
+    let other = dir.path().join("other");
+    std::fs::create_dir(&other).unwrap();
+    git(&repo, &["config", "core.worktree", other.to_str().unwrap()]);
+    assert!(git::checkout(&repo).await.is_err());
 }

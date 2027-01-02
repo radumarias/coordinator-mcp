@@ -11,7 +11,7 @@ pub fn task(key: &str, needs: &[&str]) -> TaskDraft {
 }
 
 pub fn draft(tasks: Vec<TaskDraft>) -> PlanDraft {
-    PlanDraft { title: "Retry uploads".into(), request: "Add retry".into(), tasks, reviewers: None }
+    PlanDraft { title: "Retry uploads".into(), request: "Add retry".into(), tasks, auto_merge: false }
 }
 
 pub fn build(d: PlanDraft) -> anyhow::Result<Feature> {
@@ -19,22 +19,10 @@ pub fn build(d: PlanDraft) -> anyhow::Result<Feature> {
 }
 
 #[test]
-fn a_plan_gets_three_providers_by_default() {
+fn a_plan_is_written_by_claude_and_asks_before_each_merge_unless_it_says_otherwise() {
     let f = build(draft(vec![task("api", &[])])).unwrap();
-    assert_eq!(f.reviewers, vec![Provider::Claude, Provider::Codex, Provider::Antigravity]);
-    assert_eq!(f.tasks[0].coder, Provider::Claude);
-}
-
-#[test]
-fn fewer_than_three_different_reviewers_is_refused() {
-    for reviewers in
-        [vec![], vec![Provider::Claude, Provider::Codex], vec![Provider::Claude, Provider::Codex, Provider::Codex]]
-    {
-        let mut d = draft(vec![task("api", &[])]);
-        d.reviewers = Some(reviewers);
-        let err = build(d).unwrap_err().to_string();
-        assert!(err.contains("three different providers"), "{err}");
-    }
+    assert_eq!((f.tasks[0].coder, f.auto_merge), (Provider::Claude, false));
+    assert!(build(PlanDraft { auto_merge: true, ..draft(vec![task("api", &[])]) }).unwrap().auto_merge);
 }
 
 #[test]

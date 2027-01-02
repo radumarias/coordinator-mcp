@@ -87,6 +87,11 @@ impl Worker {
     pub fn reviewer() -> Worker {
         Worker { suffix: format!("-{}", new_uid()), ..Worker::default() }
     }
+
+    /// Whether it hasn't been seen at work yet.
+    pub fn unbegun(&self) -> bool {
+        self.prompt.is_some()
+    }
 }
 
 pub fn new_uid() -> String {
@@ -112,9 +117,10 @@ pub struct PlanDraft {
     pub request: String,
     /// The coding tasks. Most features need one.
     pub tasks: Vec<TaskDraft>,
-    /// Three different providers. Leave out for Claude, Codex and Antigravity.
+    /// Merge this plan's tasks without asking the person each time. Only when they or their instructions
+    /// asked for that. They see it in the question that starts the plan.
     #[serde(default)]
-    pub reviewers: Option<Vec<Provider>>,
+    pub auto_merge: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -150,7 +156,9 @@ pub struct Feature {
     pub title: String,
     pub request: String,
     pub state: FeatureState,
-    pub reviewers: Vec<Provider>,
+    /// The person agreed that its tasks are merged without another question.
+    #[serde(default)]
+    pub auto_merge: bool,
     pub tasks: Vec<Task>,
 }
 
@@ -161,8 +169,9 @@ pub enum Phase {
     Waiting,
     Coding,
     Reviewing,
-    /// All three reviews are in.
-    Reviewed,
+    /// The coder reported a commit, and no review of it is under way. The lead decides what is next.
+    #[serde(alias = "reviewed")]
+    Reported,
     Merged,
     Cancelled,
 }
@@ -180,22 +189,37 @@ pub struct Task {
     pub token_sha: Option<String>,
     pub rounds: Vec<Round>,
     pub findings: Vec<Finding>,
-    /// Whether the lead sent it back for more than the blocking findings.
-    pub more_to_change: bool,
+    /// What the coder said when it last reported.
+    #[serde(default)]
+    pub report: Option<String>,
     /// What the lead told the coder since the plan. Reviewers have to know it too.
     pub decisions: Vec<String>,
     /// Messages from other coders that came during the reviews.
     pub mail: Vec<String>,
+    /// The last merge of it.
     pub merged: Option<String>,
+    /// The files that its merges changed.
+    #[serde(default)]
+    pub files: Vec<String>,
+    /// Its coder, once that is put away. It can be brought back with its conversation.
+    #[serde(default)]
+    pub archived: Option<AgentRef>,
+    /// What came up after each merge that it was opened again for.
+    #[serde(default)]
+    pub reopened: Vec<String>,
 }
 
-/// The three reviews of one commit.
+/// A commit that the coder reported, and the reviews that the lead asked for, if any. More reviews of
+/// the same commit are another round.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Round {
     pub number: u32,
     pub commit: String,
     /// The branch it was compared with.
     pub target: String,
+    /// What the lead wants the reviewers to do, or to look at.
+    #[serde(default)]
+    pub brief: Option<String>,
     /// In random order, which is also the order of the aliases, so an alias gives nobody away.
     pub reviews: Vec<ReviewSlot>,
 }
@@ -207,6 +231,9 @@ pub struct ReviewSlot {
     /// Sealed: only [`Task::unsealed_reviews`] hands this out.
     pub review: Option<ReviewDoc>,
 }
+
+/// Why a blocking finding is accepted that was still open when the person had the work merged.
+pub const MERGED_WITH: &str = "merged with it";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -281,11 +308,6 @@ fn alias(index: usize) -> String {
 
 impl Feature {
     pub fn from_draft(id: String, uid: String, lead: String, draft: PlanDraft) -> Result<Feature> {
-        let reviewers = draft.reviewers.unwrap_or_else(|| Provider::ALL.to_vec());
-        let mut distinct = reviewers.clone();
-        distinct.sort();
-        distinct.dedup();
-        ensure!(reviewers.len() == 3 && distinct.len() == 3, "a plan needs reviews from three different providers");
         ensure!(!draft.title.trim().is_empty(), "the plan needs a title");
         ensure!(!draft.tasks.is_empty(), "the plan has no tasks");
         for (i, t) in draft.tasks.iter().enumerate() {
@@ -328,10 +350,13 @@ impl Feature {
                 token_sha: None,
                 rounds: vec![],
                 findings: vec![],
-                more_to_change: false,
+                report: None,
                 decisions: vec![],
                 mail: vec![],
                 merged: None,
+                files: vec![],
+                archived: None,
+                reopened: vec![],
             })
             .collect();
         Ok(Feature {
@@ -341,7 +366,7 @@ impl Feature {
             title: draft.title,
             request: draft.request,
             state: FeatureState::Draft,
-            reviewers,
+            auto_merge: draft.auto_merge,
             tasks,
         })
     }
@@ -363,6 +388,11 @@ impl Feature {
                 t.phase = Phase::Coding;
             }
         }
+    }
+
+    /// Whether nothing in it is left to do.
+    pub fn is_over(&self) -> bool {
+        self.tasks.iter().all(|t| matches!(t.phase, Phase::Merged | Phase::Cancelled))
     }
 
     /// The Board channel for this feature.
@@ -406,33 +436,55 @@ impl Task {
         self.open_blockers().into_iter().map(|f| f.id.clone()).collect()
     }
 
-    /// Starts the reviews of `commit`, compared with the branch `target`.
-    pub fn open_round(&mut self, commit: &str, target: &str, reviewers: &[Provider]) -> Result<&Round> {
+    /// Takes the coder's word that `commit` is done, to be merged into `target`. Returns whether that is
+    /// new since the last round.
+    pub fn report(&mut self, commit: &str, target: &str, summary: &str) -> Result<bool> {
         match self.phase {
             Phase::Coding => {}
-            Phase::Reviewing | Phase::Reviewed => bail!("task {} is already with the reviewers", self.key),
+            Phase::Reviewing | Phase::Reported => bail!("task {} is already reported", self.key),
             _ => bail!("task {} isn't being worked on", self.key),
         }
-        ensure!(
-            !self.round().is_some_and(|r| r.is_of(commit, target)),
-            "there is no new commit since the last reviews"
-        );
-        let mut order = reviewers.to_vec();
-        order.shuffle(&mut rand::rng());
-        self.phase = Phase::Reviewing;
-        self.rounds.push(Round {
-            number: self.rounds.len() as u32 + 1,
-            commit: commit.into(),
-            target: target.into(),
-            reviews: order
-                .into_iter()
-                .map(|provider| ReviewSlot { provider, worker: Worker::reviewer(), review: None })
-                .collect(),
-        });
-        Ok(self.rounds.last().expect("just pushed"))
+        self.phase = Phase::Reported;
+        self.report = Some(summary.into());
+        let new = !self.round().is_some_and(|r| r.commit == commit && r.target == target);
+        if new {
+            self.next_round(commit.into(), target.into());
+        }
+        Ok(new)
     }
 
-    /// Takes one review. The third one opens all three and updates the findings.
+    fn next_round(&mut self, commit: String, target: String) {
+        let number = self.rounds.len() as u32 + 1;
+        self.rounds.push(Round { number, commit, target, brief: None, reviews: vec![] });
+    }
+
+    /// Has these reviewers look at the reported commit.
+    pub fn start_reviews(&mut self, reviewers: &[Provider], brief: Option<String>) -> Result<&Round> {
+        ensure!(
+            self.phase != Phase::Reviewing,
+            "reviews of {} are under way. Wait for them, or call stop_reviews",
+            self.key
+        );
+        ensure!(self.phase == Phase::Reported, "task {} has no finished commit to review", self.key);
+        ensure!(!reviewers.is_empty(), "name at least one reviewer");
+        let round = self.round().context("nothing was reported")?;
+        if !round.reviews.is_empty() {
+            let (commit, target) = (round.commit.clone(), round.target.clone());
+            self.next_round(commit, target);
+        }
+        let mut order = reviewers.to_vec();
+        order.sort();
+        order.dedup();
+        order.shuffle(&mut rand::rng());
+        self.phase = Phase::Reviewing;
+        let round = self.rounds.last_mut().expect("there is one");
+        round.brief = brief.filter(|b| !b.trim().is_empty());
+        let slot = |provider| ReviewSlot { provider, worker: Worker::reviewer(), review: None };
+        round.reviews = order.into_iter().map(slot).collect();
+        Ok(round)
+    }
+
+    /// Takes one review. The last one opens them all and updates the findings.
     pub fn submit_review(&mut self, provider: Provider, review: ReviewDoc) -> Result<RoundProgress> {
         ensure!(self.phase == Phase::Reviewing, "task {} isn't being reviewed", self.key);
         let round = self.rounds.last_mut().context("no round is open")?;
@@ -444,12 +496,28 @@ impl Task {
         if missing > 0 {
             return Ok(RoundProgress::Waiting(missing));
         }
-        self.phase = Phase::Reviewed;
+        self.open_reviews();
+        Ok(RoundProgress::Complete)
+    }
+
+    /// Goes on without the reviews that aren't in, and returns their places. The others open.
+    pub fn stop_reviews(&mut self) -> Result<Vec<ReviewSlot>> {
+        ensure!(self.phase == Phase::Reviewing, "task {} isn't being reviewed", self.key);
+        let round = self.rounds.last_mut().context("no round is open")?;
+        let (done, pending) = std::mem::take(&mut round.reviews).into_iter().partition(|s| s.review.is_some());
+        round.reviews = done;
+        self.open_reviews();
+        Ok(pending)
+    }
+
+    fn open_reviews(&mut self) {
+        self.phase = Phase::Reported;
+        let Some(round) = self.rounds.last() else { return };
         let number = round.number;
         let reviews: Vec<_> = round.reviews.iter().filter_map(|s| s.review.clone()).collect();
         for f in self.findings.iter_mut().filter(|f| f.is_open(Severity::Blocking)) {
             let fixed = |r: &ReviewDoc| r.previous.iter().any(|p| p.id == f.id && p.status == PreviousStatus::Fixed);
-            if reviews.iter().all(fixed) {
+            if !reviews.is_empty() && reviews.iter().all(fixed) {
                 f.status = FindingStatus::Fixed { round: number };
             }
         }
@@ -464,12 +532,11 @@ impl Task {
                 });
             }
         }
-        Ok(RoundProgress::Complete)
     }
 
     /// The last complete round, or a refusal that says only how many reviews are missing.
     fn complete_round(&self) -> Result<&Round> {
-        let round = self.round().with_context(|| format!("task {} hasn't been reviewed yet", self.key))?;
+        let round = self.round().with_context(|| format!("the coder hasn't reported {} yet", self.key))?;
         let missing = round.missing();
         let total = round.reviews.len();
         ensure!(missing == 0, "{missing} of {total} reviews are still missing. They open together once all are in");
@@ -490,41 +557,34 @@ impl Task {
             .collect())
     }
 
-    /// The commit that may be merged into `target`, given what the coder's worktree looks like now.
+    /// The commit that may be merged into `target`, given what the coder's worktree looks like now. How it
+    /// was reviewed is up to the lead and the person.
     pub fn merge_gate(&self, head: &str, clean: bool, target: &str) -> Result<String> {
         ensure!(self.phase != Phase::Merged, "task {} is already merged", self.key);
         ensure!(self.phase != Phase::Cancelled, "task {} was cancelled", self.key);
         let round = self.complete_round()?;
-        ensure!(self.phase == Phase::Reviewed, "the coder is still working on changes to {}", self.key);
-        // They haven't seen everything that a merge would bring into another branch.
+        ensure!(self.phase == Phase::Reported, "the coder is still working on changes to {}", self.key);
+        // Nobody has seen everything that a merge would bring into another branch.
         ensure!(
             round.target == target,
-            "the reviewers compared it with {}, and work is merged into {target} now. Call request_changes with a note \
-             asking the coder to report again, and it gets three new reviews",
+            "{} was reported for {}, and work is merged into {target} now. Call request_changes with a note asking the \
+             coder to report again",
+            self.key,
             round.target
         );
         ensure!(
             head == round.commit,
-            "the code changed since the reviews: they are of {}, and the branch is at {head}",
+            "the code changed since it was reported: that was {}, and the branch is at {head}",
             round.commit
         );
-        ensure!(clean, "the coder's worktree has uncommitted changes that nobody reviewed");
-        let open = self.open_blockers();
-        if !open.is_empty() {
-            let list: Vec<_> = open.iter().map(|f| format!("{} ({})", f.id, f.title)).collect();
-            bail!(
-                "blocking findings are still open: {}. Send them back with request_changes, or ask the \
-                 person to waive them",
-                list.join(", ")
-            );
-        }
+        ensure!(clean, "the coder's worktree has uncommitted changes that nobody reported");
         Ok(round.commit.clone())
     }
 
     /// Goes back to coding and returns the findings to send: every open blocker, and `also`.
     pub fn request_changes(&mut self, also: &[String], note: Option<&str>) -> Result<Vec<Finding>> {
         self.complete_round()?;
-        ensure!(self.phase == Phase::Reviewed, "task {} isn't waiting for a decision", self.key);
+        ensure!(self.phase == Phase::Reported, "task {} isn't waiting for a decision", self.key);
         for id in also {
             let known = self.findings.iter().any(|f| f.id == *id && f.status == FindingStatus::Open);
             ensure!(known, "there is no open finding {id}");
@@ -543,7 +603,6 @@ impl Task {
         for f in self.findings.iter_mut().filter(|f| f.is_open(Severity::Minor) && also.contains(&f.id)) {
             f.status = FindingStatus::Sent;
         }
-        self.more_to_change = has_note || send.iter().any(|f| f.severity == Severity::Minor);
         if let Some(note) = note.filter(|_| has_note) {
             self.decisions.push(note.into());
         }
@@ -551,27 +610,15 @@ impl Task {
         Ok(send)
     }
 
-    /// Goes back to the reviews of `head` when the coder has nothing left to change: only blocking
-    /// findings were sent back, and all were accepted since. Returns whether that was so.
-    pub fn settle(&mut self, head: &str, target: &str) -> bool {
-        let reviewed = self.round().is_some_and(|r| r.is_of(head, target));
-        let settled = reviewed && self.is_settled();
-        if settled {
-            self.phase = Phase::Reviewed;
-        }
-        settled
-    }
-
-    /// Notes what the lead told the coder. After that, work that was reviewed isn't finished.
-    pub fn decide(&mut self, decision: String) {
-        self.decisions.push(decision);
-        self.more_to_change = true;
-    }
-
-    /// Whether the coder has nothing left to change in what was reviewed.
-    pub fn is_settled(&self) -> bool {
-        let open = self.more_to_change || !self.open_blockers().is_empty();
-        self.phase == Phase::Coding && !self.rounds.is_empty() && !open
+    /// Goes back to its coder after the merge, because of `issue`.
+    pub fn reopen(&mut self, issue: &str) -> Result<()> {
+        ensure!(self.phase == Phase::Merged, "only a task that is merged can be opened again, and {} isn't", self.key);
+        ensure!(!issue.trim().is_empty(), "say what came up");
+        self.decisions.push(format!("After the merge, this came up: {issue}"));
+        self.reopened.push(issue.into());
+        self.worker = Worker::default();
+        self.phase = Phase::Coding;
+        Ok(())
     }
 
     /// The open blocking finding with this id.
@@ -594,8 +641,9 @@ impl Task {
 }
 
 impl Round {
-    fn is_of(&self, commit: &str, target: &str) -> bool {
-        self.commit == commit && self.target == target
+    /// Its reviewers, not in its own order, which the aliases follow.
+    pub fn by_provider(&self) -> impl Iterator<Item = &ReviewSlot> {
+        Provider::ALL.into_iter().filter_map(|p| self.reviews.iter().find(|slot| slot.provider == p))
     }
 
     /// The reviewers whose review isn't in.
@@ -617,6 +665,9 @@ pub struct Lead {
     /// The branch finished work is merged into.
     pub target: String,
     pub token_sha: String,
+    /// What [`git::settings`](crate::git::settings) found before any agent was there, and what the
+    /// person accepted since. A lead from an earlier version has none.
+    pub git_settings: Option<Vec<String>>,
     pub agent: Option<AgentRef>,
 }
 
@@ -798,6 +849,17 @@ impl State {
         self.retired.retain(|r| r.agent.name != agent.name);
         let repo = self.lead(lead).ok().map(|l| l.repo.clone());
         self.retired.push(Retired { agent, lead: lead.into(), review_of: repo.filter(|_| reviewer), attempts: 0 });
+    }
+
+    /// Takes back a question about merging this task, because what it says may not be so any more.
+    pub fn withdraw_merge(&mut self, feature: &str, task: &str) {
+        let about = |a: &Action| matches!(a, Action::Merge { feature: f, task: t, .. } if f == feature && t == task);
+        self.approvals.retain(|a| !about(&a.action));
+    }
+
+    /// The questions that still fit the plan.
+    pub fn open_questions(&self) -> impl Iterator<Item = &Approval> {
+        self.approvals.iter().filter(|a| self.check(&a.action).is_ok())
     }
 
     /// Whether the plan still allows this, as far as the state can tell.

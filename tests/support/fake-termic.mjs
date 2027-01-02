@@ -5,6 +5,7 @@
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync, appendFileSync } from "node:fs";
 import { join } from "node:path";
+import { createInterface } from "node:readline";
 
 const root = process.env.FAKE_TERMIC_DIR;
 mkdirSync(root, { recursive: true });
@@ -32,7 +33,7 @@ const summary = (t) => ({ id: t.id, name: t.name, project: "p", agent: t.agent, 
 const [verb, ...rest] = process.argv.slice(2);
 const flags = {}, words = [], agentArgs = [];
 if (!rest.includes("--no-launch")) fail(9, "this would open Termic again after the person quit it");
-const boolean = new Set(["--no-launch", "--worktree", "--main", "--yolo", "--json", "--no-group", "--queue", "--yes", "--resume", "--wait"]);
+const boolean = new Set(["--no-launch", "--worktree", "--main", "--yolo", "--json", "--no-group", "--queue", "--yes", "--resume", "--wait", "--help", "--no-setup"]);
 for (let i = 0; i < rest.length; i++) {
   const a = rest[i];
   if (a.startsWith("--arg=")) agentArgs.push(a.slice(6));
@@ -42,7 +43,9 @@ for (let i = 0; i < rest.length; i++) {
 }
 const text = flags["-p"] === "-" ? readFileSync(0, "utf8") : flags["-p"];
 
-if (verb === "new") {
+if (verb === "new" && flags["--help"]) {
+  console.log("Create a task. --allow-path PATH");
+} else if (verb === "new") {
   const name = words[0];
   // Termic goes on with this even when nobody waits for the answer any more.
   while (existsSync(join(root, "slow-start"))) await sleep(25);
@@ -61,15 +64,23 @@ if (verb === "new") {
   if (flags["--worktree"]) {
     branch = `termic/${name}`;
     path = join(root, "worktrees", name);
+    // A branch from an earlier agent of that name stays.
+    while (git(process.cwd(), "branch", "--list", branch)) branch += "-2";
     git(process.cwd(), "branch", "--no-track", branch, flags["--base"]);
     git(process.cwd(), "worktree", "add", "-q", path, branch);
   }
   const task = { id, name, agent: flags["--agent"], path, branch, main: !!flags["--main"], repo: process.cwd(), sandbox: flags["--sandbox"] ?? "off", yolo: !!flags["--yolo"], args: agentArgs, prompt: text };
+  const parent = !flags["--no-group"] && tasks().find((t) => t.id === process.env.TERMIC_TASK_ID);
+  if (parent) task.group = parent.id;
   // A window that reloads loses a prompt that is still being typed. The state comes before the task
   // is there to see, so that a test that then stops the agent has the last word.
-  state(id, existsSync(join(root, "prompts-get-lost")) ? "done" : "working");
+  const starts = [["asks-at-start", "needs_input"], ["programs-are-missing", "exited"], ["prompts-get-lost", "done"]];
+  state(id, starts.find(([file]) => existsSync(join(root, file)))?.[1] ?? "working");
   save(task);
   console.log(JSON.stringify({ task: summary(task) }));
+} else if (verb === "send" && flags["--help"]) {
+  const old = ["no-panel", "types-into-menus"].some((file) => existsSync(join(root, file)));
+  console.log(old ? "Prompt a task's agent." : "Prompt a task's agent. A menu on the agent's screen is not typed into.");
 } else if (verb === "send") {
   const t = find(words[0]);
   if (isOff(workState(t)) && !flags["--resume"]) fail(1, "no agent is running");
@@ -104,8 +115,21 @@ if (verb === "new") {
     if (Date.now() > until) { console.log(JSON.stringify({ task_id: t.id, outcome: "timeout" })); process.exit(7); }
     await sleep(25);
   }
+} else if (verb === "project" && words[0] === "defaults") {
+  // The default of a Termic that nobody changed.
+  const said = existsSync(join(root, "defaults")) ? readFileSync(join(root, "defaults"), "utf8") : '{"sandbox": "off", "yolo": false}';
+  if (said === "none") fail(2, "unrecognized subcommand 'defaults'");
+  if (words[1] !== "p1") fail(1, `no project named "${words[1]}"`);
+  console.log(said);
 } else if (verb === "project") {
-  console.log(JSON.stringify({ projects: [{ id: "p1", name: "p", root_path: readFileSync(join(root, "project"), "utf8") }] }));
+  const file = join(root, "project");
+  if (words[0] === "add") writeFileSync(file, words[1]);
+  const project = existsSync(file) && { id: "p1", name: "p", root_path: readFileSync(file, "utf8") };
+  console.log(JSON.stringify(words[0] === "add" ? { project } : { projects: project ? [project] : [] }));
+} else if (verb === "agents") {
+  const missing = existsSync(join(root, "missing-agents")) ? readFileSync(join(root, "missing-agents"), "utf8").split(" ") : [];
+  const agents = ["claude", "codex", "agy"].map((id) => ({ id, kind: "agent", enabled: !missing.includes(id), installed: true, usable: !missing.includes(id) }));
+  console.log(JSON.stringify({ agents }));
 } else if (verb === "status") {
   const t = find(words[0]);
   const docker = existsSync(join(root, "docker-by-default")) && t.branch === "HEAD";
@@ -117,6 +141,9 @@ if (verb === "new") {
   const t = find(words[0]);
   state(t.id, "inactive");
   console.log(JSON.stringify({ task_id: t.id, name: t.name, project: "p", stopped_agents: 1 }));
+} else if (verb === "open") {
+  appendFileSync(join(root, "opened"), `${find(words[0]).id}\n`);
+  console.log("{}");
 } else if (verb === "list") {
   const live = tasks().filter((t) => !t.archived);
   console.log(JSON.stringify({ tasks: live.map((t) => ({ ...summary(t), work_state: workState(t) })) }));
@@ -132,4 +159,34 @@ if (verb === "new") {
   }
   save({ ...t, archived: true });
   console.log(JSON.stringify({ task_id: t.id, name: t.name, project: "p", killed_agents: 1 }));
+} else if (verb === "restore") {
+  if (existsSync(join(root, "no-restore"))) fail(2, "unrecognized subcommand 'restore'");
+  const t = tasks().find((t) => t.archived && t.id === words[0]) ?? fail(1, `no archived task "${words[0]}"`);
+  git(t.repo, "worktree", "add", "-q", t.path, t.branch);
+  if (!flags["--no-setup"]) writeFileSync(join(t.path, "setup-ran"), "");
+  state(t.id, "inactive");
+  save({ ...t, archived: false });
+  console.log(JSON.stringify({ task_id: t.id, name: t.name, project: "p", path: t.path }));
+} else if (verb === "panel") {
+  if (!flags["--help"]) appendFileSync(join(root, "panel-tries"), "x");
+  // As an older Termic answers.
+  if (existsSync(join(root, "no-panel"))) fail(2, "unrecognized subcommand 'panel'");
+  if (flags["--help"]) process.exit(0);
+  const t = find(words[0]);
+  const file = (ext) => join(root, `${t.id}.${ext}`);
+  const say = (event) => console.log(JSON.stringify(event));
+  say({ event: "ready", owner_task: t.id });
+  createInterface({ input: process.stdin })
+    .on("line", (list) => {
+      writeFileSync(file("panel.new"), list);
+      renameSync(file("panel.new"), file("panel"));
+    })
+    .on("close", () => process.exit(0));
+  setInterval(() => {
+    if (existsSync(join(root, "app-not-running"))) fail(8, "connection to Termic lost");
+    if (!existsSync(file("press"))) return;
+    const press = readFileSync(file("press"), "utf8");
+    rmSync(file("press"));
+    say({ event: "press", ...JSON.parse(press) });
+  }, 25);
 } else fail(2, `unknown command ${verb}`);

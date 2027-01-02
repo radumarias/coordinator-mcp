@@ -111,13 +111,6 @@ pub enum Answer {
 }
 
 impl ReviewFolder {
-    /// Removes files with these names that are part of the commit, which this reviewer didn't
-    /// write.
-    pub fn clear(&self) {
-        let _ = std::fs::remove_file(self.0.join(REVIEW_FILE));
-        self.clear_question();
-    }
-
     pub fn clear_question(&self) {
         let _ = std::fs::remove_file(self.0.join(QUESTION_FILE));
     }

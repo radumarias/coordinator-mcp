@@ -127,7 +127,7 @@ impl World {
         std::fs::write(
             w.home().join("config.toml"),
             format!(
-                "listen = \"127.0.0.1:{}\"\nreviewer_isolation = \"best-effort\"\n\
+                "listen = \"127.0.0.1:{}\"\nreviewer_isolation = \"best-effort\"\nask_before_start = true\n\
                  [board]\nurl = \"{}\"\nstart = false\n\
                  [termic]\ncommand = \"{}\"\n\
                  [timing]\ntick_ms = 40\nwait_secs = 1\nnudge_ms = 150\nmax_nudges = 2\n",
@@ -145,7 +145,7 @@ impl World {
         self.dir.path().join("coord")
     }
 
-    fn command(&self) -> Command {
+    pub fn command(&self) -> Command {
         let mut c = Command::new(env!("CARGO_BIN_EXE_coord"));
         c.env("COORD_HOME", self.home())
             .env("XDG_CONFIG_HOME", &self.board.config_home)
@@ -158,6 +158,10 @@ impl World {
         self.command().args(args).output().unwrap()
     }
 
+    pub fn coord_says(&self, args: &[&str]) -> String {
+        String::from_utf8(self.coord(args).stdout).unwrap()
+    }
+
     pub async fn start_daemon(&mut self) {
         // Written once it listens.
         let token = self.home().join("admin.token");
@@ -165,6 +169,11 @@ impl World {
         let log = std::fs::File::options().create(true).append(true).open(self.dir.path().join("coord.log")).unwrap();
         self.daemon = Some(self.command().arg("serve").stdout(Stdio::null()).stderr(log).spawn().unwrap());
         eventually("the coordinator", async || token.exists().then_some(())).await;
+    }
+
+    /// What the coordinator printed.
+    pub fn log(&self) -> String {
+        std::fs::read_to_string(self.dir.path().join("coord.log")).unwrap_or_default()
     }
 
     /// Sends the coordinator a signal, such as `-TERM`.
@@ -197,9 +206,24 @@ impl World {
         request.send().await.unwrap().status().as_u16()
     }
 
+    /// Puts a line in the settings, in place of one for the same key, and starts the coordinator again.
+    pub async fn set(&mut self, line: &str) {
+        self.kill_daemon();
+        let file = self.home().join("config.toml");
+        let config = std::fs::read_to_string(&file).unwrap();
+        let key = line.split(' ').next().unwrap();
+        let config = match config.lines().find(|l| l.starts_with(key)) {
+            Some(old) => config.replace(old, line),
+            None => format!("{line}\n{config}"),
+        };
+        std::fs::write(&file, config).unwrap();
+        self.start_daemon().await;
+    }
+
     /// Turns something on that the stand-in for Termic can do, until the file is removed.
     pub fn termic_has(&self, what: &str) -> PathBuf {
         let file = self.dir.path().join("termic").join(what);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         std::fs::write(&file, "").unwrap();
         file
     }
@@ -328,9 +352,23 @@ impl World {
     }
 
     /// Has the coder commit a change and report it.
-    pub async fn finish(&self, agent: &Agent, coder: &Client, file: &str, text: &str) -> String {
+    pub async fn report(&self, agent: &Agent, coder: &Client, file: &str, text: &str) -> String {
         let c = commit(&agent.path(), file, text);
         coder.call("report", json!({"status": "done", "summary": format!("Changed {file}")})).await.unwrap();
+        c
+    }
+
+    /// The same, and then the lead asks everybody for a review.
+    pub async fn finish(&self, agent: &Agent, coder: &Client, file: &str, text: &str) -> String {
+        let c = self.report(agent, coder, file, text).await;
+        let lead = self.connect(&self.agent("coord-lead").await, Person::CannotBeAsked, Protocol::Current).await;
+        let features = self.saved()["features"].clone();
+        let id = &agent.info["id"];
+        for f in features.as_array().unwrap() {
+            for t in f["tasks"].as_array().unwrap().iter().filter(|t| t["worker"]["agent"]["id"] == *id) {
+                lead.call("start_reviews", json!({"feature": f["id"], "task": t["key"]})).await.unwrap();
+            }
+        }
         c
     }
 
@@ -400,6 +438,9 @@ impl Agent {
     fn file(&self, ext: &str) -> PathBuf {
         self.root.join(format!("{}.{ext}", self.info["id"].as_str().unwrap()))
     }
+    pub fn works(&self) -> bool {
+        std::fs::read_to_string(self.file("state")).is_ok_and(|s| s == "working")
+    }
     pub fn stops(&self) {
         std::fs::write(self.file("state"), "done").unwrap();
     }
@@ -433,6 +474,28 @@ impl Agent {
             .env("FAKE_TERMIC_DIR", &self.root)
             .stdout(Stdio::null());
         assert!(c.status().unwrap().success());
+    }
+    /// Waits until the panel beside this agent looks right, and returns it.
+    pub async fn panel(&self, what: &str, ok: impl Fn(&Value) -> bool) -> Value {
+        eventually(&format!("the panel to show {what}"), async || {
+            serde_json::from_str(&std::fs::read_to_string(self.file("panel")).ok()?).ok().filter(&ok)
+        })
+        .await
+    }
+    /// Waits for a question in the panel that contains `needle`.
+    pub async fn asked(&self, needle: &str) -> Value {
+        let find = |p: &Value| {
+            let items = p["sections"][0]["items"].as_array()?;
+            items.iter().find(|i| i["text"].as_str().unwrap().contains(needle)).cloned()
+        };
+        find(&self.panel(needle, |p| find(p).is_some()).await).unwrap()
+    }
+    /// The person presses a button in the panel.
+    pub fn press(&self, item: &Value, button: &str) {
+        let press = json!({"item": item["id"], "version": item["version"], "button": button});
+        let new = self.file("press-new");
+        std::fs::write(&new, press.to_string()).unwrap();
+        std::fs::rename(new, self.file("press")).unwrap();
     }
     pub fn write(&self, name: &str, text: &str) {
         std::fs::write(self.path().join(name), text).unwrap();

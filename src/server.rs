@@ -27,6 +27,24 @@ pub const ADMIN_TOKEN_FILE: &str = "admin.token";
 pub struct NewLead {
     pub repo: std::path::PathBuf,
     pub target: Option<String>,
+    pub accept: Accept,
+}
+
+/// What the person said about git settings that changed since the last lead was started.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Accept {
+    Nothing,
+    All,
+    /// What they were shown, which is the `changed` of an earlier [`LeadThere`].
+    Shown(String),
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct LeadThere {
+    /// What became of the lead, or nothing when none was started.
+    pub said: Option<String>,
+    /// Git settings that the person has to accept first.
+    pub changed: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -105,7 +123,8 @@ pub fn router(coordinator: Arc<Coordinator>, home: &Path) -> Result<Router> {
         .route(
             "/admin/leads",
             post(async |State(c): State<Arc<Coordinator>>, Json(new): Json<NewLead>| {
-                finish(async move { c.add_lead(new.repo, new.target).await }).await
+                finish(async move { Ok(serde_json::to_string(&c.add_lead(new.repo, new.target, new.accept).await?)?) })
+                    .await
             }),
         )
         .route(
@@ -119,7 +138,7 @@ pub fn router(coordinator: Arc<Coordinator>, home: &Path) -> Result<Router> {
         .route(
             "/admin/approvals/{id}",
             post(async |State(c): State<Arc<Coordinator>>, UrlPath(id): UrlPath<u32>, Json(d): Json<Decision>| {
-                finish(async move { c.decide_from_terminal(id, d.nonce, d.approve).await }).await
+                finish(async move { c.decide_outside_chat(id, d.nonce, d.approve).await }).await
             }),
         )
         .layer(middleware::from_fn_with_state(Arc::<str>::from(token_sha(&admin)), admin_door))

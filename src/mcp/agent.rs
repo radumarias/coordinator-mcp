@@ -25,7 +25,7 @@ enum Status {
 
 #[derive(Deserialize, JsonSchema)]
 struct ReportArgs {
-    /// "done" when everything is committed and ready for review, "stuck" when you can't go on.
+    /// "done" when everything is committed and ready, "stuck" when you can't go on.
     status: Status,
     /// What you did, or what stops you.
     summary: String,
@@ -46,7 +46,7 @@ struct PostArgs {
 #[tool_router]
 impl AgentTools {
     #[tool(
-        description = "Say that your task is done, which sends your commit to three reviewers, or that you are stuck."
+        description = "Say that your task is done, and the lead decides what happens with your commit, or that you are stuck."
     )]
     async fn report(&self, Parameters(a): Parameters<ReportArgs>, who: CoderId) -> Called {
         Ok(answer(match a.status {

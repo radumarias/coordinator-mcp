@@ -9,9 +9,10 @@ use clap::{Parser, Subcommand};
 use coordinator_mcp::board::Board;
 use coordinator_mcp::config::{self, Config};
 use coordinator_mcp::coordinator::Coordinator;
+use coordinator_mcp::hook;
 use coordinator_mcp::runner::termic::TermicRunner;
-use coordinator_mcp::server::{self, ADMIN_TOKEN_FILE, Decision, NewLead, Question};
-use coordinator_mcp::store::Store;
+use coordinator_mcp::server::{self, ADMIN_TOKEN_FILE, Accept, Decision, LeadThere, NewLead, Question};
+use coordinator_mcp::store::{Store, create_private_dir};
 use coordinator_mcp::text::plain;
 use serde_json::Value;
 use tokio::process::{Child, Command};
@@ -20,7 +21,7 @@ use tokio::signal::unix::{Signal, SignalKind, signal};
 /// The Board release this program is tested with.
 const BOARD_PACKAGE: &str = "@vercel/board@0.88.0";
 
-/// Leads coding agents through a plan, three hidden reviews and a merge you approve.
+/// Leads coding agents through a plan, hidden reviews and a merge you approve.
 #[derive(Parser)]
 #[command(name = "coord", version)]
 struct Cli {
@@ -40,29 +41,55 @@ enum Cmd {
         /// The branch finished work is merged into. Without it, the one that is checked out.
         #[arg(long)]
         target: Option<String>,
+        /// Go on with the repository's git settings as they are now, though they changed since the last lead.
+        #[arg(long)]
+        accept_git_settings: bool,
+        /// When the coordinator is still starting, wait for it.
+        #[arg(long)]
+        wait: bool,
     },
+    /// Trust the folder of the reviews in Claude Code, so that it asks once and not at every review.
+    Trust,
     /// Show what runs and what waits for you.
     Status,
     /// Answer yes to a question the coordinator asked.
     Approve { id: u32 },
     /// Answer no to a question the coordinator asked.
     Reject { id: u32 },
+    /// What a lead's Claude Code asks before it acts. It reads the event from its input.
+    #[command(hide = true)]
+    Hook,
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
     let filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info,rmcp=warn".into());
-    tracing_subscriber::fmt().with_env_filter(filter).with_writer(std::io::stderr).init();
+    tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr)
+        .with_ansi(std::io::stderr().is_terminal())
+        .init();
+    let command = Cli::parse().command;
+    // It works without the rest, which may be stopped or broken.
+    if let Cmd::Hook = command {
+        if let Some(answer) = hook::answer(&std::io::read_to_string(std::io::stdin())?) {
+            println!("{answer}");
+        }
+        return Ok(());
+    }
     let home = config::home()?;
     let config = Config::load(&home)?;
-    match Cli::parse().command {
+    match command {
+        Cmd::Hook => unreachable!("answered above"),
         Cmd::Serve => serve(home, config).await,
-        Cmd::Lead { repo, target } => {
+        Cmd::Lead { repo, target, accept_git_settings, wait } => {
             let repo = repo.canonicalize().with_context(|| format!("there is no folder {}", repo.display()))?;
-            let api = Api::new(&home, &config)?;
-            println!("{}", api.post("leads", &NewLead { repo, target }).await?);
-            Ok(())
+            if wait {
+                wait_for_coordinator(&home, &config).await;
+            }
+            lead(&Api::new(&home, &config)?, repo, target, accept_git_settings).await
         }
+        Cmd::Trust => trust(&home).await,
         Cmd::Status => {
             let status: Value = serde_json::from_str(&Api::new(&home, &config)?.get("status").await?)?;
             print_status(&status);
@@ -71,6 +98,65 @@ async fn main() -> Result<()> {
         Cmd::Approve { id } => decide(&Api::new(&home, &config)?, id, true).await,
         Cmd::Reject { id } => decide(&Api::new(&home, &config)?, id, false).await,
     }
+}
+
+/// Termic runs `coord lead` with this set when it opens a companion for a project.
+const COMPANION: &str = "TERMIC_COMPANION";
+/// What the person said yes to there, as this program printed it.
+const CONFIRMED: &str = "TERMIC_CONFIRMED";
+/// The exit code that has Termic ask them.
+const ASKS: i32 = 10;
+/// Comes first, where it is in view however long the list is.
+const CONTINUE: &str = "Remove what isn't yours first. Continue accepts all of these.\n\n";
+
+/// Opens a repository's lead, or says what the person has to accept before.
+async fn lead(api: &Api, repo: PathBuf, target: Option<String>, accept: bool) -> Result<()> {
+    let companion = std::env::var_os(COMPANION).is_some();
+    let confirmed = std::env::var(CONFIRMED).ok().filter(|_| companion);
+    let accept = match confirmed.as_deref().and_then(|text| text.strip_prefix(CONTINUE)) {
+        _ if accept => Accept::All,
+        Some(shown) => Accept::Shown(shown.into()),
+        None => Accept::Nothing,
+    };
+    let there: LeadThere = serde_json::from_str(&api.post("leads", &NewLead { repo, target, accept }).await?)?;
+    match (there.said, there.changed) {
+        (_, Some(changed)) if companion => {
+            println!("{CONTINUE}{changed}");
+            std::process::exit(ASKS)
+        }
+        (said, Some(changed)) => {
+            let how = format!("{changed}\n\nRemove what isn't yours. To accept the rest, add --accept-git-settings.");
+            let Some(said) = said else { bail!("no new lead is started.\n\n{how}") };
+            println!("{said}\n\n{how}");
+        }
+        (said, None) => println!("{}", said.unwrap_or_default()),
+    }
+    Ok(())
+}
+
+/// Until it answers, or for as long as a first start with its download of Board may take. What is
+/// wrong after that, the command itself says.
+async fn wait_for_coordinator(home: &Path, config: &Config) {
+    let began = Instant::now();
+    while began.elapsed() < Duration::from_secs(150) {
+        if let Ok(api) = Api::new(home, config)
+            && api.get("status").await.is_ok()
+        {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+}
+
+/// Claude Code asks for each new folder whether to trust it, and every review gets a new one. A yes
+/// for the folder that holds them all covers them, and only the person can give it.
+async fn trust(home: &Path) -> Result<()> {
+    let folder = config::review_folders(home);
+    create_private_dir(&folder)?;
+    println!("Claude opens in the folder that holds all reviews. Trust it there, and then leave with /exit.");
+    let status = Command::new("claude").current_dir(&folder).status().await.context("can't run claude")?;
+    ensure!(status.success(), "claude ended with {status}");
+    Ok(())
 }
 
 async fn serve(home: PathBuf, config: Config) -> Result<()> {
@@ -247,8 +333,15 @@ fn print_status(status: &Value) {
     }
 }
 
+/// With the folder, because a coordinator may well be running on another one.
+fn not_running(home: &Path) -> String {
+    let start = config::command(home, "serve");
+    format!("no coordinator is running with its data in {}. Start it with: {start}", home.display())
+}
+
 /// The running coordinator, as this command reaches it.
 struct Api {
+    home: PathBuf,
     base: String,
     token: String,
     http: reqwest::Client,
@@ -256,18 +349,13 @@ struct Api {
 
 impl Api {
     fn new(home: &Path, config: &Config) -> Result<Api> {
-        let token = std::fs::read_to_string(home.join(ADMIN_TOKEN_FILE))
-            .context("the coordinator isn't running. Start it with: coord serve")?;
+        let token = std::fs::read_to_string(home.join(ADMIN_TOKEN_FILE)).with_context(|| not_running(home))?;
         let http = reqwest::Client::builder().no_proxy().build()?;
-        Ok(Api { base: format!("{}/admin", config.url()), token, http })
+        Ok(Api { home: home.into(), base: format!("{}/admin", config.url()), token, http })
     }
 
     async fn send(&self, request: reqwest::RequestBuilder) -> Result<String> {
-        let answer = request
-            .bearer_auth(&self.token)
-            .send()
-            .await
-            .context("the coordinator isn't running. Start it with: coord serve")?;
+        let answer = request.bearer_auth(&self.token).send().await.with_context(|| not_running(&self.home))?;
         let status = answer.status();
         let text = answer.text().await?;
         ensure!(status.is_success(), if text.is_empty() { format!("the coordinator answered {status}") } else { text });

@@ -4,11 +4,14 @@ use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
 use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use sha2::{Digest, Sha256};
 use tokio::process::Command;
 
 /// How many commits before the reviewed ones a reviewer can look back on.
 const HISTORY: u32 = 50;
+/// The folder with the commit, in the folder of its reviewer.
+pub const REPO: &str = "repo";
 
 #[derive(Debug)]
 pub enum MergeError {
@@ -64,6 +67,70 @@ fn text(path: &Path) -> Result<&str> {
     path.to_str().with_context(|| format!("{} isn't valid UTF-8", path.display()))
 }
 
+/// The settings in the repository's own config, as `key=value`, without those that make no
+/// difference to the commands here. An agent that can commit can write them. Many have git run a
+/// program, and the coordinator has no sandbox. The hooks that git runs for a new worktree are listed
+/// too, because Termic makes one outside the sandbox.
+pub async fn settings(dir: &Path) -> Result<Vec<String>> {
+    let list = git(dir, &["config", "--list", "--show-scope", "--includes", "-z"]).await?;
+    let fields: Vec<_> = list.split('\0').collect();
+    let own = fields.as_chunks::<2>().0.iter().filter(|f| matches!(f[0], "local" | "worktree")).map(|f| f[1]);
+    let matters = own.filter(|setting| !is_harmless(setting.lines().next().unwrap_or_default()));
+    let mut all: Vec<_> = matters.map(|setting| setting.replacen('\n', "=", 1)).collect();
+    let hooks = common_dir(dir).await?.join("hooks");
+    for name in ["post-checkout", "post-index-change", "reference-transaction"] {
+        if let Ok(hook) = std::fs::read(hooks.join(name)) {
+            all.push(format!("hooks.{name}={:x}", Sha256::digest(hook)));
+        }
+    }
+    Ok(all)
+}
+
+/// Settings that git, git-lfs and the person write in the course of ordinary work.
+fn is_harmless(key: &str) -> bool {
+    let (section, rest) = key.split_once('.').unwrap_or((key, ""));
+    let name = rest.rsplit('.').next().unwrap_or_default();
+    match section {
+        "branch" => true,
+        "remote" => ["url", "pushurl", "fetch", "gh-resolved"].contains(&name),
+        "submodule" => ["url", "active"].contains(&name),
+        "lfs" => {
+            !rest.starts_with("extension.")
+                && !rest.starts_with("customtransfer.")
+                && !rest.ends_with("standalonetransferagent")
+        }
+        _ => false,
+    }
+}
+
+/// Whether the person has commits here signed.
+async fn signs(repo: &Path) -> Result<bool> {
+    Ok(git(repo, &["config", "--type=bool", "--default=false", "--get", "commit.gpgsign"]).await? == "true")
+}
+
+/// The same, with GPG.
+pub async fn signs_with_gpg(repo: &Path) -> bool {
+    let format = git(repo, &["config", "--default=openpgp", "--get", "gpg.format"]).await;
+    format.is_ok_and(|f| f == "openpgp") && signs(repo).await.unwrap_or(false)
+}
+
+/// What git asks GPG to sign with: the key that is set, or the committer.
+pub async fn signing_key(repo: &Path) -> Result<String> {
+    let set = git(repo, &["config", "--default=", "--get", "user.signingkey"]).await?;
+    if !set.is_empty() {
+        return Ok(set);
+    }
+    let committer = git(repo, &["var", "GIT_COMMITTER_IDENT"]).await?;
+    let (name, _) = committer.rsplit_once('>').context("git doesn't know who commits")?;
+    Ok(format!("{name}>"))
+}
+
+/// The files that differ between two commits.
+pub async fn changed_files(repo: &Path, from: &str, to: &str) -> Result<Vec<String>> {
+    let list = git(repo, &["diff", "--name-only", "--no-renames", "-z", from, to]).await?;
+    Ok(list.split('\0').filter(|f| !f.is_empty()).map(Into::into).collect())
+}
+
 pub async fn head(dir: &Path) -> Result<String> {
     git(dir, &["rev-parse", "HEAD"]).await
 }
@@ -87,7 +154,12 @@ pub async fn checkout(dir: &Path) -> Result<(PathBuf, Option<String>)> {
     let dirs = git(dir, &["rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir"]).await;
     let dirs = dirs.context("not a git repository")?;
     let main = if dirs.lines().next() == dirs.lines().last() {
-        git(dir, &["rev-parse", "--show-toplevel"]).await?
+        let main = git(dir, &["rev-parse", "--show-toplevel"]).await?;
+        ensure!(
+            dir.canonicalize()?.starts_with(&main),
+            "this repository's git settings say that its files are in {main}"
+        );
+        main
     } else {
         let list = git(dir, &["worktree", "list", "--porcelain"]).await?;
         list.lines().next().and_then(|l| l.strip_prefix("worktree ")).context("no worktree")?.to_string()
@@ -118,12 +190,18 @@ fn review_copy(place: &Path) -> PathBuf {
     place.join(place.file_name().unwrap_or_default())
 }
 
+/// What all worktrees of a repository share: its `.git`.
+pub async fn common_dir(repo: &Path) -> Result<PathBuf> {
+    Ok(git(repo, &["rev-parse", "--path-format=absolute", "--git-common-dir"]).await?.into())
+}
+
 /// Puts `commit` in a new folder inside `place`, for a reviewer, and returns that folder. One left
 /// there by a crash is replaced.
 ///
 /// The folder is listed as a worktree of the repository, which is what Termic asks for. But it
-/// holds a small repository of its own, so a sandboxed reviewer can't change anything in the real
-/// one.
+/// holds a small repository of its own in [`REPO`], so a sandboxed reviewer can't change anything in
+/// the real one. The folder itself is no repository, because agents ask for each new repository
+/// whether to trust it.
 pub async fn add_review_copy(repo: &Path, place: &Path, commit: &str, base: &str) -> Result<PathBuf> {
     remove_review_copy(repo, place).await?;
     let path = &review_copy(place);
@@ -131,13 +209,15 @@ pub async fn add_review_copy(repo: &Path, place: &Path, commit: &str, base: &str
     // The lock keeps it listed while it has no `.git`.
     std::fs::remove_file(path.join(".git"))?;
     let format = git(repo, &["rev-parse", "--show-object-format"]).await?;
-    git(path, &["init", "--quiet", "--object-format", &format]).await?;
+    let copy = &path.join(REPO);
+    std::fs::create_dir(copy)?;
+    git(copy, &["init", "--quiet", "--object-format", &format]).await?;
     let ahead: u32 = git(repo, &["rev-list", "--count", &format!("{base}..{commit}")]).await?.parse()?;
     let depth = (ahead + HISTORY).to_string();
-    git(path, &["fetch", "--quiet", "--no-tags", "--depth", &depth, text(repo)?, commit]).await?;
+    git(copy, &["fetch", "--quiet", "--no-tags", "--depth", &depth, text(repo)?, commit]).await?;
     // Files in Git LFS aren't there to copy, so they stay pointers.
     let no_lfs = ["-c", "filter.lfs.smudge=", "-c", "filter.lfs.process=", "-c", "filter.lfs.required=false"];
-    git(path, &[&no_lfs[..], &["checkout", "--quiet", "--detach", commit]].concat()).await?;
+    git(copy, &[&no_lfs[..], &["checkout", "--quiet", "--detach", commit]].concat()).await?;
     Ok(path.clone())
 }
 
@@ -165,7 +245,7 @@ pub async fn remove_review_copy(repo: &Path, place: &Path) -> Result<()> {
 }
 
 /// The worktree that has `branch` checked out, if one does.
-async fn worktree_of(repo: &Path, branch: &str) -> Result<Option<PathBuf>> {
+pub async fn worktree_of(repo: &Path, branch: &str) -> Result<Option<PathBuf>> {
     let list = git(repo, &["worktree", "list", "--porcelain"]).await?;
     let wanted = format!("branch refs/heads/{branch}");
     let mut path = None;
@@ -237,7 +317,7 @@ async fn merge_commit(repo: &Path, target: &str, commit: &str, message: &str) ->
     }
     let mut args = vec!["commit-tree", tree, "-p", target, "-p", commit, "-m", message];
     // Unlike `git merge`, this signs only when it is told to.
-    if git(repo, &["config", "--type=bool", "--default=false", "--get", "commit.gpgsign"]).await? == "true" {
+    if signs(repo).await? {
         args.push("-S");
     }
     Ok(git(repo, &args).await?)
