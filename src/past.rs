@@ -6,7 +6,7 @@ use crate::model::{Feature, FeatureState, State, Task};
 /// be a file or a commit. Without words, all of them, newest first.
 pub fn find<'a>(s: &'a State, lead: &str, query: &str) -> Vec<(&'a Feature, &'a Task)> {
     let trim = |w: &str| w.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase();
-    let mut words: Vec<_> = query.split_whitespace().map(trim).collect();
+    let mut words: Vec<_> = query.split_whitespace().map(trim).filter(|w| !w.is_empty()).collect();
     words.sort();
     words.dedup();
     // Shorter ones are part of many others, so they count only as whole words, when there is nothing else.
@@ -21,7 +21,7 @@ pub fn find<'a>(s: &'a State, lead: &str, query: &str) -> Vec<(&'a Feature, &'a 
         let text = everything(f, t);
         (words.iter().filter(|w| says(&text, w)).count(), f, t)
     });
-    let mut found: Vec<_> = scored.filter(|(score, ..)| *score > 0 || words.is_empty()).collect();
+    let mut found: Vec<_> = scored.filter(|(score, ..)| *score > 0 || query.trim().is_empty()).collect();
     found.sort_by_key(|(score, ..)| std::cmp::Reverse(*score));
     found.into_iter().map(|(_, f, t)| (f, t)).collect()
 }

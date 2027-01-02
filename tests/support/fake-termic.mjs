@@ -33,7 +33,7 @@ const summary = (t) => ({ id: t.id, name: t.name, project: "p", agent: t.agent, 
 const [verb, ...rest] = process.argv.slice(2);
 const flags = {}, words = [], agentArgs = [];
 if (!rest.includes("--no-launch")) fail(9, "this would open Termic again after the person quit it");
-const boolean = new Set(["--no-launch", "--worktree", "--main", "--yolo", "--json", "--no-group", "--queue", "--yes", "--resume", "--wait", "--help"]);
+const boolean = new Set(["--no-launch", "--worktree", "--main", "--yolo", "--json", "--no-group", "--queue", "--yes", "--resume", "--wait", "--help", "--no-setup"]);
 for (let i = 0; i < rest.length; i++) {
   const a = rest[i];
   if (a.startsWith("--arg=")) agentArgs.push(a.slice(6));
@@ -160,6 +160,7 @@ if (verb === "new" && flags["--help"]) {
   if (existsSync(join(root, "no-restore"))) fail(2, "unrecognized subcommand 'restore'");
   const t = tasks().find((t) => t.archived && t.id === words[0]) ?? fail(1, `no archived task "${words[0]}"`);
   git(t.repo, "worktree", "add", "-q", t.path, t.branch);
+  if (!flags["--no-setup"]) writeFileSync(join(t.path, "setup-ran"), "");
   state(t.id, "inactive");
   save({ ...t, archived: false });
   console.log(JSON.stringify({ task_id: t.id, name: t.name, project: "p", path: t.path }));

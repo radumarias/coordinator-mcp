@@ -27,6 +27,12 @@ fn run(home: &Path, dir: &Path, program: &str, args: &[&str]) -> bool {
     c.current_dir(dir).args(args).env("GNUPGHOME", home).output().unwrap().status.success()
 }
 
+fn fingerprint(home: &Path) -> String {
+    let list = Command::new("gpg").args(["--list-keys", "--with-colons"]).env("GNUPGHOME", home).output().unwrap();
+    let list = String::from_utf8(list.stdout).unwrap();
+    list.lines().find_map(|l| l.strip_prefix("fpr:")).unwrap().trim_matches(':').into()
+}
+
 #[tokio::test]
 async fn an_agent_signs_as_the_person_from_a_folder_that_holds_no_secret() {
     use std::os::unix::fs::PermissionsExt;
@@ -50,6 +56,12 @@ async fn an_agent_signs_as_the_person_from_a_folder_that_holds_no_secret() {
     assert!(run(&home, &repo, "git", &sign), "the person's own agent signs");
     assert!(run(&theirs, &repo, "git", &["verify-commit", "HEAD"]));
     assert!(!home.join("private-keys-v1.d").exists());
+    // This key has no passphrase, so nothing else would stop these.
+    for deed in ["--export-secret-keys", "--delete-secret-keys"] {
+        let fingerprint = fingerprint(&theirs);
+        assert!(!run(&home, dir.path(), "gpg", &["--batch", "--yes", deed, &fingerprint]), "{deed}");
+    }
+    assert!(run(&theirs, dir.path(), "gpg", &["--list-secret-keys", alice]), "it is still there");
 
     assert!(run(&theirs, dir.path(), "gpgconf", &["--kill", "gpg-agent"]));
     assert!(!run(&home, &repo, "git", &sign), "it starts no agent of its own");

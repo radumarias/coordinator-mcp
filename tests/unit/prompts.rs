@@ -37,6 +37,36 @@ fn the_reviewer_sees_the_commit_and_the_file_format_but_no_other_provider() {
 }
 
 #[test]
+fn a_finding_it_was_merged_with_is_looked_at_again_and_an_accepted_one_is_not() {
+    use coordinator_mcp::model::{Finding, FindingStatus, MERGED_WITH, Phase, Provider};
+    use coordinator_mcp::review::{ReviewFinding, Severity};
+    let f = feature();
+    let mut t = f.tasks[0].clone();
+    t.phase = Phase::Coding;
+    t.report(C1, "main", "Done").unwrap();
+    for (id, reason) in [("F1", MERGED_WITH), ("F2", "It is a prototype")] {
+        t.findings.push(Finding {
+            id: id.into(),
+            round: 1,
+            reviewer: "codex".into(),
+            finding: ReviewFinding {
+                severity: Severity::Blocking,
+                file: None,
+                line: None,
+                title: format!("{id} race"),
+                detail: "Two writers".into(),
+            },
+            status: FindingStatus::Waived { reason: reason.into() },
+        });
+    }
+    t.start_reviews(&Provider::ALL, None).unwrap();
+    let p = prompts::reviewer(&f, &t, BASE, "/r".as_ref());
+    let (known, accepted) = p.split_once("# Accepted by the person").unwrap();
+    assert!(known.contains("F1 race") && known.contains("raise it again") && !known.contains("F2 race"), "{p}");
+    assert!(accepted.contains("F2 race") && !accepted.contains("F1 race"), "{p}");
+}
+
+#[test]
 fn a_coder_whose_task_opens_again_is_told_everything_in_case_it_forgot() {
     let mut f = feature();
     let t = &mut f.tasks[0];

@@ -56,15 +56,20 @@ impl Keys {
         if public.is_empty() {
             bail!("GPG has no key {key}");
         }
-        let socket = done(&self.gpgconf, &["--list-dirs", "agent-socket"], &[]).await?;
+        // Signs, but doesn't give keys away or delete them, as the usual one does.
+        let socket = done(&self.gpgconf, &["--list-dirs", "agent-extra-socket"], &[]).await?;
+        let socket = String::from_utf8(socket)?.trim().to_string();
+        // gpgconf doesn't look at the gpg-agent.conf that can move it or turn it off.
+        if !Path::new(&socket).exists() {
+            bail!("gpg-agent has no extra socket at {socket}");
+        }
         create_private_dir(home)?;
         let home_arg = home.to_str().context("that folder isn't valid UTF-8")?;
         // Done with this folder from the start, so that none of the person's own options count.
         done(&self.gpg, &["--homedir", home_arg, "--batch", "--no-autostart", "--import"], &public).await?;
         std::fs::write(home.join("gpg.conf"), "no-autostart\n")?;
         // GnuPG follows this to the real socket.
-        let socket = String::from_utf8_lossy(&socket);
-        std::fs::write(home.join("S.gpg-agent"), format!("%Assuan%\nsocket={}\n", socket.trim()))?;
+        std::fs::write(home.join("S.gpg-agent"), format!("%Assuan%\nsocket={socket}\n"))?;
         Ok(true)
     }
 }

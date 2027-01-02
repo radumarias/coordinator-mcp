@@ -23,8 +23,8 @@ use crate::board::{Board, Message};
 use crate::config::{self, Config, Isolation};
 use crate::git::{self, MergeError};
 use crate::model::{
-    Action, Approval, Feature, FeatureState, FindingStatus, LEAD, Lead, Phase, PlanDraft, Provider, Recipient, Round,
-    State, Task, Watch, new_uid,
+    Action, Approval, Feature, FeatureState, FindingStatus, LEAD, Lead, MERGED_WITH, Phase, PlanDraft, Provider,
+    Recipient, Round, State, Task, Watch, new_uid,
 };
 use crate::past;
 use crate::prompts;
@@ -680,7 +680,7 @@ impl Coordinator {
                 let t = f.task_mut(task)?;
                 // The question named them, and a yes accepted them.
                 for finding in t.findings.iter_mut().filter(|f| f.is_open(Severity::Blocking)) {
-                    finding.status = FindingStatus::Waived { reason: "merged with it".into() };
+                    finding.status = FindingStatus::Waived { reason: MERGED_WITH.into() };
                 }
                 t.phase = Phase::Merged;
                 t.merged = Some(merged.clone());

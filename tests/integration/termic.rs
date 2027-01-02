@@ -284,6 +284,7 @@ async fn an_archived_agent_comes_back_with_its_branch_and_a_new_token() {
     r.remove(&a).await.unwrap();
     assert_eq!(r.restore(&a, &with_token("second")).await.unwrap().unwrap(), a);
     assert!(a.path.join("a.rs").exists());
+    assert!(!a.path.join("setup-ran").exists(), "it would run outside the sandbox, on what the agent wrote");
     assert!(!r.find(&a.id).await.unwrap().unwrap().open, "a message opens it");
     assert!(std::fs::read_to_string(repo.join(".git/coord/f1-api.json")).unwrap().contains("second"));
     r.restore(&a, &with_token("third")).await.unwrap().expect("one that is there stays");

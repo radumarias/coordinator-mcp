@@ -232,6 +232,9 @@ pub struct ReviewSlot {
     pub review: Option<ReviewDoc>,
 }
 
+/// Why a blocking finding is accepted that was still open when the person had the work merged.
+pub const MERGED_WITH: &str = "merged with it";
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FindingStatus {

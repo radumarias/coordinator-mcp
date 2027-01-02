@@ -1,5 +1,5 @@
 use coordinator_mcp::model::State;
-use coordinator_mcp::store::Store;
+use coordinator_mcp::store::{Store, move_dir};
 
 #[tokio::test]
 async fn state_survives_a_restart_and_only_the_owner_reads_it() {
@@ -51,4 +51,20 @@ fn a_damaged_state_file_is_an_error_not_a_fresh_start() {
     std::fs::write(dir.path().join("state.json"), "{nope").unwrap();
     assert!(Store::open(dir.path()).is_err());
     assert_eq!(std::fs::read_to_string(dir.path().join("state.json")).unwrap(), "{nope");
+}
+
+#[test]
+fn a_folder_moves_within_a_disk_and_to_another_one() {
+    // On Linux this one is in memory.
+    let other = Some(std::path::Path::new("/dev/shm")).filter(|d| d.is_dir());
+    let here = tempfile::tempdir().unwrap();
+    let there = other.map_or_else(tempfile::tempdir, tempfile::tempdir_in).unwrap();
+    for (name, to) in [("a", here.path().join("moved")), ("b", there.path().join("moved"))] {
+        let from = here.path().join(name);
+        std::fs::create_dir(&from).unwrap();
+        std::fs::write(from.join("gpg.conf"), name).unwrap();
+        move_dir(&from, &to).unwrap();
+        assert_eq!(std::fs::read_to_string(to.join("gpg.conf")).unwrap(), name);
+        assert!(!from.exists());
+    }
 }

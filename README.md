@@ -53,7 +53,7 @@ coord lead
 A new Termic tab opens with the lead. Tell it what you want built.
 If you close that tab, the same command brings it back.
 Finished work is merged into the branch that is checked out, or the one you name with `--target`.
-Coders commit as you would, signed if you sign yours, and push their own branch when the work needs it. They don't ask first, unless your instructions say so.
+Coders commit as you would, signed if you sign yours, and push their own branch when the work needs it. They don't ask first, unless your instructions say so. An agent in the sandbox signs with a copy of your public key from when it was started. After you renew that key, start the lead again.
 The coordinator itself pushes nothing.
 
 | Command | What it does |
@@ -146,7 +146,7 @@ It isn't a wall against a hostile agent on your own account.
 - Without a sandbox, an agent can do whatever you can on this machine. That includes reading sealed reviews and the coordinator's own token in `~/.coord`, and with that token it could answer your questions itself. The rest of this list is about agents in the sandbox.
 - An agent in the sandbox works without asking you for permission at each step.
 - For the lead and the coders the sandbox covers files, not the network. They can write to their own worktree and to the repository's `.git`, not to the rest of your checkout, other worktrees or `~/.coord`. The lead works in your checkout itself.
-- They can use your keys while the key agents have them unlocked: sign anything as you, and push wherever your SSH key or git credentials can. They can't read the private keys themselves. Protect the branches that matter on the server.
+- They can use your keys while the key agents have them unlocked: sign anything as you, and push wherever your SSH key or git credentials can. Their own GPG setup can't export or delete your keys, but the sandbox doesn't keep them from your main GPG agent, which lets a program that asks it directly do both. A passphrase protects a key from being exported that way. Protect the branches that matter on the server.
 - They need `.git` to commit, so one that set out to could move your branches, change the hooks and settings there that your own git commands run, or read another coder's token. Protect your main branch on GitHub if that matters.
 - The coordinator itself runs git outside the sandbox. It refuses to when a git setting of the repository was added or changed since the lead was started, until you accept them: `coord lead` shows them. It doesn't notice a setting that was removed. A coder that changes them in the instant between that look and the git command gets past it, and so does one that changes a script in its worktree which your own settings already run.
 - The lead can read its own token. One that set out to could answer the approval form with it, instead of you. The buttons in the panel and `coord approve` are out of its reach.

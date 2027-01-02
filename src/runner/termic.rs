@@ -19,7 +19,7 @@ use crate::git;
 use crate::keys::Keys;
 use crate::model::{AgentRef, Provider};
 use crate::panel::Panel;
-use crate::store::{create_private_dir, write_private};
+use crate::store::{create_private_dir, move_dir, write_private};
 use crate::text::plain;
 
 /// Termic's documented exit codes.
@@ -203,7 +203,7 @@ impl TermicRunner {
             }
             let home = signing_home(&token_place(spec).await?);
             remove_signing_home(&home);
-            std::fs::rename(&stage, &home)?;
+            move_dir(&stage, &home)?;
             anyhow::Ok(Some(home))
         };
         made.await.unwrap_or_else(|e| {
@@ -432,9 +432,12 @@ impl AgentRunner for TermicRunner {
     async fn restore(&self, agent: &AgentRef, spec: &StartSpec) -> Result<Option<AgentRef>> {
         // First, because it may run as soon as it is back. It looks for them where they were.
         self.give_token(spec).await?;
-        self.give_signing_home(spec).await;
+        // The sandbox that counts is the one it was started in. Without one, it takes no notice of this.
+        self.give_signing_home(&StartSpec { sandbox: Sandbox::Files, ..spec.clone() }).await;
         if self.find(&agent.id).await?.is_none() {
-            let a = self.run(None, &strings(&["restore", &agent.id, "--json"]), None, COMMAND_LIMIT).await?;
+            // The setup script would run outside the sandbox, on a branch that the agent wrote.
+            let restore = strings(&["restore", &agent.id, "--no-setup", "--json"]);
+            let a = self.run(None, &restore, None, COMMAND_LIMIT).await?;
             match a.code {
                 0 => {}
                 NOT_RUNNING => return Err(a.error("restore")),

@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use crate::git::REPO;
-use crate::model::{AliasedReview, Feature, Finding, FindingStatus, Lead, Task};
+use crate::model::{AliasedReview, Feature, Finding, FindingStatus, Lead, MERGED_WITH, Task};
 use crate::review::{QUESTION_FILE, REVIEW_FILE, Verdict};
 
 /// How the lead is told to work, sent with its tools.
@@ -113,7 +113,8 @@ pub fn reopened(f: &Feature, t: &Task, target: &str) -> String {
     let issue = t.reopened.last().map(String::as_str).unwrap_or_default();
     notice(&format!(
         "Your task {key} was merged into {target} as {merged}, and it is open again because of this:\n\n{issue}\n\n\
-         {target} has moved on since, so merge it into your branch first. Then see to this, commit everything and \
+         {target} has moved on since, so merge it into your branch first. Your folder was made again without the \
+         project's setup script, so install again what you need. Then see to this, commit everything and \
          call report again. In case you don't remember the task:\n\n{all}",
         key = t.key,
         all = coder(f, t),
@@ -129,7 +130,16 @@ pub fn reviewer(f: &Feature, t: &Task, base: &str, folder: &Path) -> String {
         earlier += "\n# Findings from earlier rounds\n\nSay in \"previous\" whether each one is \"fixed\" or still \"open\":\n\n";
         earlier += &list(blockers);
     }
-    let waived: Vec<_> = t.findings.iter().filter(|x| matches!(x.status, FindingStatus::Waived { .. })).collect();
+    let waived = |known: bool| {
+        let is = move |x: &&Finding| matches!(&x.status, FindingStatus::Waived { reason } if (reason == MERGED_WITH) == known);
+        t.findings.iter().filter(is).collect::<Vec<_>>()
+    };
+    let (known, waived) = (waived(true), waived(false));
+    if !known.is_empty() {
+        earlier +=
+            "\n# Known when this task was merged before\n\nWhere one of these is still there, raise it again:\n\n";
+        earlier += &list(known);
+    }
     if !waived.is_empty() {
         earlier += "\n# Accepted by the person\n\nDon't raise these again:\n\n";
         earlier += &list(waived);

@@ -2,7 +2,7 @@
 
 use std::fs::{File, TryLockError};
 use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -66,6 +66,25 @@ pub fn create_private_dir(dir: &Path) -> Result<()> {
     std::fs::create_dir_all(dir).with_context(|| format!("can't create {}", dir.display()))?;
     std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
     Ok(())
+}
+
+/// Moves a folder of plain files, also to another disk. Nothing may be at `to`, and what others put
+/// there meanwhile is never written over.
+pub fn move_dir(from: &Path, to: &Path) -> Result<()> {
+    match std::fs::rename(from, to) {
+        Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => {}
+        done => return Ok(done?),
+    }
+    std::fs::DirBuilder::new().mode(0o700).create(to)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        if entry.file_type()?.is_file() {
+            let new =
+                std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(to.join(entry.file_name()));
+            new?.write_all(&std::fs::read(entry.path())?)?;
+        }
+    }
+    Ok(std::fs::remove_dir_all(from)?)
 }
 
 /// Replaces a file in one step. A temporary file is created with owner-only access.
