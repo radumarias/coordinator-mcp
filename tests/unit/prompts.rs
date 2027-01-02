@@ -14,7 +14,7 @@ fn feature() -> Feature {
 fn the_coder_is_told_to_commit_report_and_who_else_is_there() {
     let f = feature();
     let p = prompts::coder(&f, &f.tasks[0]);
-    for needle in ["Do it.", "commit", "push", "report", "ask_lead", "ui"] {
+    for needle in ["Do it.", "commit", "push this branch whenever the work needs it", "report", "ask_lead", "ui"] {
         assert!(p.contains(needle), "missing {needle:?} in {p}");
     }
     assert!(!p.contains("gpg"), "it signs as the person does");

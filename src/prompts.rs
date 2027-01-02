@@ -33,7 +33,7 @@ as it is, call waive_finding.
 a question. Set auto_merge in a plan only when they or their instructions ask for that. After the merge \
 the coder's worktree goes away, and its conversation stays.
 
-Coders commit, and push their own branch when that is asked for. Their sandbox can sign with GPG and not \
+Coders commit and push their own branch on their own, as the work needs it. Their sandbox can sign with GPG and not \
 with an SSH key. When one can't sign, ask the person whether it may commit without a signature. Push the branch that work is merged \
 into, or open a pull request, only when the person or the instructions say so.
 
@@ -86,8 +86,9 @@ pub fn coder(f: &Feature, t: &Task) -> String {
          # What the person asked for\n\n{request}\n\n\
          # Your task: {task}\n\n{instructions}\n{decided}\n\
          # How to work\n\n\
-         - Work only in this folder, on the branch that is checked out. Commit as you go. Push this branch, \
-         and no other, when the task or the instructions ask for it. Don't merge your work yourself.\n\
+         - Work only in this folder, on the branch that is checked out. Commit as you go, and push this \
+         branch whenever the work needs it, without asking. Push no other branch, and don't merge your work yourself. The \
+         instructions may have rules for this, and they come first.\n\
          - Follow the repository's own instructions, and run its tests.\n\
          - Commits are signed if the person signs theirs. When signing or pushing fails, don't work around \
          it: say so with ask_lead.\n\
