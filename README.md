@@ -53,7 +53,7 @@ coord lead
 A new Termic tab opens with the lead. Tell it what you want built.
 If you close that tab, the same command brings it back.
 Finished work is merged into the branch that is checked out, or the one you name with `--target`.
-Coders commit as you would, signed if you sign yours, and push their own branch when the work needs it. They don't ask first, unless your instructions say so. An agent in the sandbox signs with a copy of your public key from when it was started. After you renew that key, start the lead again.
+Coders commit as you would, signed if you sign yours, and push their own branch when the work needs it. They don't ask first, unless your instructions say so. An agent in the sandbox signs with a copy of your public key from when it was started. After you renew that key, archive the lead in Termic and start it again.
 The coordinator itself pushes nothing.
 
 | Command | What it does |

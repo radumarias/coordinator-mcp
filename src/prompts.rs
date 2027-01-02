@@ -136,8 +136,7 @@ pub fn reviewer(f: &Feature, t: &Task, base: &str, folder: &Path) -> String {
     };
     let (known, waived) = (waived(true), waived(false));
     if !known.is_empty() {
-        earlier +=
-            "\n# Known when this task was merged before\n\nWhere one of these is still there, raise it again:\n\n";
+        earlier += "\n# Known when this task was merged before\n\nWhere one of these is still there, raise it again, unless the person accepted it since:\n\n";
         earlier += &list(known);
     }
     if !waived.is_empty() {
