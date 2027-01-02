@@ -292,7 +292,9 @@ async fn reviewers_hear_from_nobody_unless_they_ask() {
 
 #[tokio::test]
 async fn a_silent_agent_is_reminded_and_then_the_lead_hears() {
-    let w = World::new().await;
+    let mut w = World::new().await;
+    // Longer than a message takes on a busy machine. One that is still on its way counts as tried.
+    w.set("nudge_ms = 1000").await;
     let lead = w.lead(Person::Approves, Protocol::Current).await;
     let f = w.started(&lead, &[("api", &[])]).await;
     let (agent, coder) = w.coder("f1-api").await;
@@ -303,7 +305,7 @@ async fn a_silent_agent_is_reminded_and_then_the_lead_hears() {
     agent.stops();
     w.agent("coord-lead").await.told("stopped").await;
     assert!(lead.json("status", json!({})).await["needs_you"].to_string().contains("api"));
-    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
     assert_eq!(agent.inbox().len(), 2, "it stops reminding");
     lead.call("message_agent", json!({"feature": f, "agent": "api", "text": "Please carry on"})).await.unwrap();
     w.finish(&agent, &coder, "a.rs", "1").await;

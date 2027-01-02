@@ -212,8 +212,11 @@ impl World {
         let file = self.home().join("config.toml");
         let config = std::fs::read_to_string(&file).unwrap();
         let key = line.split(' ').next().unwrap();
-        let rest: String = config.lines().filter(|l| !l.starts_with(key)).map(|l| format!("{l}\n")).collect();
-        std::fs::write(&file, format!("{line}\n{rest}")).unwrap();
+        let config = match config.lines().find(|l| l.starts_with(key)) {
+            Some(old) => config.replace(old, line),
+            None => format!("{line}\n{config}"),
+        };
+        std::fs::write(&file, config).unwrap();
         self.start_daemon().await;
     }
 
